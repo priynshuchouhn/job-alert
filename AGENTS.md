@@ -45,6 +45,10 @@ First check the version with `python3 --version` (Windows: `py -3 --version`). I
 | `python3 job_alert.py today --days 7 --no-open` | Jobs from the past week, printed only |
 | `python3 job_alert.py search "Company" --exp fresher --days 3` | One-off search, saves nothing |
 | `python3 job_alert.py skills` | Skills the matching jobs ask for, ranked; opens `skills.html` |
+| `python3 job_alert.py resume` | What's saved for resumes, and what's missing |
+| `python3 job_alert.py resume setup [part]` | Ask the student about their background; answers are saved once |
+| `python3 job_alert.py resume import file.json` | Save answers collected another way (same shape as `resume export`) |
+| `python3 job_alert.py resume make "<title or link>"` | Write one resume now (costs money on OpenRouter) |
 | `python3 job_alert.py companies` | Companies being watched |
 | `python3 job_alert.py remove "Company"` | Stop watching a company |
 | `python3 job_alert.py test-notify` | Send a test desktop alert |
@@ -52,7 +56,12 @@ First check the version with `python3 --version` (Windows: `py -3 --version`). I
 
 Settings and history live in `~/.job-alert/` (`config.json`, `state.json`, `log.txt`, and `skills.db`, a SQLite file with matching jobs, their skills and each day's ranking).
 
+Resumes (`resume.py`) need `OPENROUTER_API_KEY` in a `.env` file in this folder, and at least contact, experience, skills and education. Answers are in `~/.job-alert/resume.db`. Run `install` after changing the key or the code, because the background checks use their own copy. Optional settings go under `"resume"` in `config.json`: `enabled`, `model`, `max_per_day`.
+
 ## Don'ts
+
+- Don't put anything in the resume answers that the student hasn't confirmed, and don't loosen the checks in `resume.py` that drop unsupported claims.
+- Don't ask for the OpenRouter key in chat, print it, or commit `.env`. This repository may be public, so never add the student's details to it either.
 
 - Don't scrape LinkedIn or collect people's details. The script only builds LinkedIn search links that the student opens while signed in.
 - Don't lower `WORKDAY_GAP` or set checks more often than every 30 minutes. Keep the load on careers sites low.

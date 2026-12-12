@@ -5,3 +5,6 @@ __pycache__/
 config.json
 config.example.json
 seen_jobs.json
+# API keys. Never commit these.
+.env
+.env.*

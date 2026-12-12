@@ -55,6 +55,23 @@ Run `python3 job_alert.py skills` (Windows: `python job_alert.py skills`), or cl
 
 It covers matching jobs from the last 30 days and is ranked again on the first check of each day. If a new skill shows up, climbs into the top 10 or becomes number 1, you get one alert for the day, and the page lists the changes under **New this week**. Only list skills you can talk about in an interview.
 
+## A resume for each job (optional)
+
+Job Alert can write a one-page resume for every new matching job, as a PDF to send and a Word file to edit. You get a second alert when it's ready. It never applies for you.
+
+1. Get a key from [openrouter.ai](https://openrouter.ai/keys) and add some credit. Expect roughly $0.10 to $0.20 a resume with the default model.
+2. Make a file called `.env` in this folder with this line: `OPENROUTER_API_KEY=your-key-here`. Don't share this file.
+3. Run `python3 job_alert.py resume setup` and answer the questions about your work, projects, skills and education. You only do this once.
+4. Run `python3 job_alert.py install` so the background checks use them.
+
+Resumes are saved in the `Job Alert Resumes` folder in your home folder, and linked from `alerts.html`.
+
+- **What gets sent:** your work history, projects, skills and the job description go to the AI model through OpenRouter. Your name, email, phone and links don't; they're added on your computer.
+- **What gets checked:** numbers, tools and product names must appear in your own answers, or the line is thrown out. Wording can still overstate things, so read each resume before you send it.
+- **Skills you don't have** are never added. They're listed next to the job instead.
+- **Top skills:** the most wanted skills from your daily ranking are always included, if they're among the skills you said you have.
+- **Skills match:** each job shows how many of the skills it names are on your resume, and which aren't. Every company's software ranks resumes its own way, so there's no single "ATS score".
+
 ## Which companies work?
 
 About 95 companies are built in, including Google, Amazon, NVIDIA, Salesforce, Adobe, Intel, JPMorgan, Oracle, PayPal, Visa, Cisco, Mastercard, Target, Stripe, Databricks, Swiggy, PhonePe, Razorpay, Meesho, CRED and Paytm. The full list is in `companies.json`.
@@ -77,6 +94,9 @@ On a Mac, type `python3`. On Windows, type `python`. Run these from this folder:
 | `python3 job_alert.py remove Rubrik` | Stop watching a company |
 | `python3 job_alert.py setup` | Change your role, experience, cities or college |
 | `python3 job_alert.py setup --role 1 --exp fresher --loc india --college "NIT Trichy" --companies "Google, Amazon" --background yes` | All the setup answers in one line |
+| `python3 job_alert.py resume` | What's saved for your resumes and what's missing |
+| `python3 job_alert.py resume setup education` | Answer one part again (contact, experience, skills, education, projects, extras, preferences) |
+| `python3 job_alert.py resume make "Oracle"` | Write a resume now for a job already found |
 | `python3 job_alert.py uninstall` | Stop the background checks |
 | `python3 job_alert.py test-notify` | Send yourself a test alert |
 

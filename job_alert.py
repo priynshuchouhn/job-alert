@@ -18,6 +18,7 @@ Other commands
     remove <company> [...]             stop watching a company
     companies                          list the companies you watch
     skills                             the skills your matching jobs ask for, most wanted first
+    resume                             resumes written for each new job (resume setup, make, list)
     setup                              answer the setup questions again
     setup --role 1 --exp fresher --loc india --college "..." --companies "Google, Amazon" --background yes
                                        the same, in one line
@@ -55,6 +56,8 @@ import urllib.request
 import webbrowser
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+
+import resume
 
 # Optional, for whoever hands this script out: put a link to your own copy of
 # companies.json here (for example a GitHub "raw" link). Every copy of the
@@ -1346,6 +1349,23 @@ details{margin-top:8px}summary{cursor:pointer;color:#5a6374}
 """
 
 
+def _resume_html(url):
+    e = html.escape
+    r = RESUMES.get(url)
+    if not r:
+        return ""
+    if r["status"] == "ready":
+        link = lambda p, label: (f'<a class="b" href="{e(pathlib.Path(p).as_uri())}" target="_blank">{label}</a>'
+                                 if p and os.path.exists(p) else "")
+        files = link(r["pdf"], "Resume (PDF)") + link(r["docx"], "Edit in Word")
+        total = len(r["matched"]) + len(r["missing"])
+        gaps = (f'<div class="meta">Resume has {len(r["matched"])} of the {total} skills this job names.'
+                + (f' Not on it: {e(", ".join(r["missing"]))}.' if r["missing"] else "") + "</div>" if total else "")
+        return files + gaps
+    return ('<div class="meta">' + ("Your resume for this job is being written." if r["status"] == "waiting" else
+                                    f'No resume for this job: {e(r["error"] or "it could not be written")}.') + "</div>")
+
+
 def _job_html(j, profile):
     e = html.escape
     tags = f'<span class="tag">{e(age_label(j))}</span>'
@@ -1356,7 +1376,7 @@ def _job_html(j, profile):
             if j.get("desc") else "")
     return (f'<div class="job"><div class="t">{e(j["title"])}{tags}</div>'
             f'<div class="meta">{e(j["location"] or "Location not shown")}</div>'
-            f'<a class="b apply" href="{e(j["url"])}" target="_blank" rel="noopener">Apply</a>{desc}</div>')
+            f'<a class="b apply" href="{e(j["url"])}" target="_blank" rel="noopener">Apply</a>{_resume_html(j["url"])}{desc}</div>')
 
 
 def _people_html(people):
@@ -1365,8 +1385,16 @@ def _people_html(people):
     return f'<div class="people">Ask for a referral (opens LinkedIn):<br>{links}</div>'
 
 
+RESUMES = {}   # job url -> its resume, refreshed each time a page is written
+
+
 def write_results_html(path, heading, subtitle, blocks, profile, notice=""):
     e = html.escape
+    try:
+        RESUMES.clear()
+        RESUMES.update(resume.by_url())
+    except sqlite3.Error as err:
+        log(f"(resume database: {err})")
     with_jobs = [b for b in blocks if b["jobs"]]
     without = [b for b in blocks if not b["jobs"]]
     parts = [f"<!DOCTYPE html><html lang='en'><head><meta charset='utf-8'>"
@@ -1989,6 +2017,7 @@ def cmd_run(args, cfg):
                 state["alerts"].append({"company": c["name"], "when": when, "job": j, "people": people})
             write_alerts_html(state, profile, stale_companies(cfg["companies"], state))
             send_alerts(cfg, c["name"], new, people)
+            queue_resumes(cfg, c["name"], new)
             found += len(new)
             save_state(state)   # so a check that gets cut off doesn't alert twice
     for group, count in skipped.items():
@@ -2000,7 +2029,179 @@ def cmd_run(args, cfg):
     rank_skills_daily(cfg)
     write_alerts_html(state, profile, stale)
     save_state(state)
+    if make_resumes(cfg, state):   # last: writing takes a while, and the job alerts shouldn't wait for it
+        write_alerts_html(state, profile, stale)
+        save_state(state)
     return found
+
+
+# Too general to be worth listing as missing from a resume.
+SOFT_SKILLS = {name for name, category, _ in SKILL_RES if category in ("Engineering", "Testing", "Ways of working")}
+
+
+def resume_settings(cfg):
+    return dict({"enabled": True, "model": resume.DEFAULT_MODEL, "max_per_day": resume.MAX_PER_DAY},
+                **(cfg.get("resume") or {}))
+
+
+def top_skills(cfg, limit=30):
+    """The latest daily ranking of skills the matching jobs ask for, most wanted first."""
+    con = skills_db()
+    key = profile_key(cfg["profile"])
+    rows = con.execute("SELECT skill FROM rankings WHERE profile=? AND day=(SELECT MAX(day) FROM rankings WHERE profile=?) "
+                       "ORDER BY rank LIMIT ?", (key, key, limit)).fetchall()
+    con.close()
+    return [skill for (skill,) in rows]
+
+
+def queue_resumes(cfg, company, jobs):
+    """Resumes are an extra: a problem with them is logged and never stops the job alerts."""
+    try:
+        # Off until the student has given their background.
+        if resume_settings(cfg)["enabled"] and os.path.exists(resume.DB_PATH) and resume.load_answers():
+            resume.queue(company, jobs)
+    except (sqlite3.Error, OSError, ValueError) as e:
+        log(f"(resumes: {e})")
+
+
+def make_resumes(cfg, state):
+    """Writes the waiting resumes and tells the student. True if something changed."""
+    settings = resume_settings(cfg)
+    try:
+        if not settings["enabled"] or not any(r["status"] == "waiting" for r in resume.by_url().values()):
+            return False
+        done, failed, problem = resume.work(find_skills, settings["model"], max_per_day=settings["max_per_day"],
+                                            soft=SOFT_SKILLS, top=top_skills(cfg))
+    except Exception as e:
+        log(f"(resumes: {type(e).__name__}: {e})")
+        return False
+    for r in done:
+        log(f"Resume ready: {r['title']} at {r['company']} (${r['cost']:.3f}) {r['pdf']}")
+        send_notice(cfg, f"Resume ready: {r['company']}", f"{r['title']}. Check it, then apply.",
+                    "Open alerts.html for the resume and apply link.", r["url"])
+    for r in failed:
+        log(f"No resume for {r['title']} at {r['company']}: {r['error']}")
+        send_notice(cfg, f"No resume for {r['company']}", f"{r['title']}: it couldn't be written. You can still apply.",
+                    "Open alerts.html for the link.", r["url"])
+    if problem:
+        log(f"Resumes are waiting: {problem}")
+        if state.get("resume_warned") != _today():
+            state["resume_warned"] = _today()
+            send_notice(cfg, "Resumes are on hold", f"{problem[:1].upper()}{problem[1:]}.", "")
+    return bool(done or failed or problem)
+
+
+def _ask_list(prompt):
+    print(f"   {prompt} One per line; press Enter on an empty line when done.")
+    out = []
+    while True:
+        line = ask("   -")
+        if not line:
+            return out
+        out.append(line)
+
+
+def _ask_work(what):
+    return {"name": ask(f"   {what} name"), "about": ask("   What is it, in one sentence"),
+            "tech": [t.strip() for t in ask("   Technologies you used, comma separated").split(",") if t.strip()],
+            "facts": _ask_list("What did you do, and what was the result? Use real numbers.")}
+
+
+def resume_questions(only=None):
+    """Asks about the parts that aren't saved yet (or the one named), and saves each as it's answered."""
+    have = resume.load_answers()
+    for section in ([only] if only else [s for s in resume.SECTIONS if s not in have]):
+        print(f"\n{section.upper()}")
+        if section == "contact":
+            a = {"name": ask("   Full name"), "location": ask("   City, country"), "phone": ask("   Phone"),
+                 "email": ask("   Email"), "links": _ask_list("Links: LinkedIn, GitHub, portfolio.")}
+            a = a if a["name"] else None
+        elif section == "experience":
+            a = []
+            while ask_yes("   Add a job or internship, newest first?", not a):
+                role = {"title": ask("   Job title"), "company": ask("   Company"), "location": ask("   Location"),
+                        "start": ask("   Start, e.g. January 2023"), "end": ask("   End", "Present"), "projects": []}
+                while ask_yes("   Add a project you worked on there?", not role["projects"]):
+                    role["projects"].append(_ask_work("Project"))
+                a.append(role)
+        elif section == "projects":
+            a = []
+            while ask_yes("   Add a personal project?", not a):
+                a.append(_ask_work("Project"))
+        elif section == "skills":
+            print("   List only skills you can discuss in an interview. Example: Languages: Java, Python")
+            a = []
+            for line in _ask_list("Write them as  Group: skill, skill."):
+                group, _, items = line.partition(":")
+                items = [i.strip() for i in (items or group).split(",") if i.strip()]
+                a.append({"group": group.strip() if ":" in line else "Skills", "items": items})
+        elif section == "education":
+            a = []
+            while ask_yes("   Add a degree?", not a):
+                a.append({"degree": ask("   Degree, e.g. B.Tech in Computer Science"), "college": ask("   College"),
+                          "dates": ask("   Years, e.g. 2019 - 2023"), "score": ask("   CGPA or percentage (optional)")})
+        elif section == "extras":
+            a = _ask_list("Certifications, awards, coding profiles (optional).")
+        else:
+            a = _ask_list("Anything resumes must always or never say (optional).")
+        if a or section not in resume.REQUIRED:
+            resume.save_answers({section: a})
+
+
+def cmd_resume(args, cfg):
+    what, rest = args.what, " ".join(args.rest)
+    resume.sync_env()
+    if what == "setup":
+        if rest and rest not in resume.SECTIONS:
+            print(f"Parts you can answer again: {', '.join(resume.SECTIONS)}")
+            return
+        resume_questions(rest or None)
+        what = "status"
+    elif what == "import":
+        with open(rest, encoding="utf-8") as f:
+            resume.save_answers(json.load(f))
+        what = "status"
+    elif what == "export":
+        print(json.dumps(resume.load_answers(), indent=2, ensure_ascii=False))
+        return
+    elif what == "list":
+        for url, r in resume.by_url().items():
+            print(f"{r['status']:8} {r['pdf'] or r['error'] or ''}\n         {url}")
+        return
+    elif what == "make":
+        con = skills_db()
+        rows = con.execute("SELECT url, company, title, location, description FROM jobs WHERE profile=? "
+                           "ORDER BY posted DESC", (profile_key(cfg["profile"]),)).fetchall()
+        con.close()
+        find = rest.lower()
+        hits = [r for r in rows if find and (find == r[0].lower() or find in f"{r[1]} {r[2]}".lower())]
+        if len(hits) != 1:
+            print(f"{len(hits)} saved jobs match. Use more of the title, or the link, of one of these:")
+            for r in (hits or rows)[:20]:
+                print(f"  {r[1]}: {r[2]}\n     {r[0]}")
+            return
+        url, company, title, location, description = hits[0]
+        resume.queue(company, [{"url": url, "title": title, "location": location, "desc": description}], again=True)
+        print(f"Writing a resume for {title} at {company}. This takes about a minute...")
+        done, failed, problem = resume.work(find_skills, args.model or resume_settings(cfg)["model"], urls=[url],
+                                            soft=SOFT_SKILLS, top=top_skills(cfg))
+        for r in done:
+            print(f"  {r['pdf']}\n  {r['docx']}\n  Cost: ${r['cost']:.3f}")
+            print(f"  Skills match: {len(r['matched'])} of {len(r['matched']) + len(r['missing'])} the job names")
+            if r["missing"]:
+                print(f"  Not on it: {', '.join(r['missing'])}")
+            if not args.no_open:
+                open_file(r["pdf"])
+        if not done:
+            print(f"  Not written: {problem or resume.by_url()[url]['error']}")
+        return
+    answers = resume.load_answers()
+    for s in resume.SECTIONS:
+        print(f"  {s:12} {'saved' if answers.get(s) else 'MISSING' if s in resume.REQUIRED else 'none (optional)'}")
+    for gap in [m for m in resume.missing_sections(answers) if m not in resume.REQUIRED]:
+        print(f"  {'':12} MISSING: {gap}")
+    print(f"  {'API key':12} {'found' if resume.api_key() else 'MISSING: put OPENROUTER_API_KEY=... in the .env file'}")
+    print(f"  {'model':12} {resume_settings(cfg)['model']}\n  {'saved in':12} {resume.OUT_DIR}")
 
 
 def cmd_skills(args, cfg):
@@ -2253,7 +2454,9 @@ def cmd_install(args, cfg):
     os.makedirs(app, exist_ok=True)
     script = os.path.join(app, "job_alert.py")
     if os.path.abspath(__file__) != script:
+        shutil.copy2(os.path.join(HERE, "resume.py"), os.path.join(app, "resume.py"))   # first: the script needs it
         shutil.copy2(os.path.abspath(__file__), script)
+        resume.sync_env()
         if os.path.exists(os.path.join(HERE, "companies.json")):
             shutil.copy2(os.path.join(HERE, "companies.json"), os.path.join(app, "companies.json"))
     mins = min(59, max(10, int(cfg.get("check_every_minutes", 30))))
@@ -2351,6 +2554,13 @@ def main():
     st.add_argument("--no-open", action="store_true", help="don't open the results in the browser")
     sub.add_parser("skills", help="skills your matching jobs ask for, most wanted first").add_argument(
         "--no-open", action="store_true", help="don't open the page in the browser")
+    rs = sub.add_parser("resume", help="resumes written for each new job")
+    rs.add_argument("what", nargs="?", default="status",
+                    choices=["status", "setup", "make", "list", "import", "export"],
+                    help="setup [part]: answer questions about your background; make <job>: write one now")
+    rs.add_argument("rest", nargs="*")
+    rs.add_argument("--model", help="with make: try another OpenRouter model")
+    rs.add_argument("--no-open", action="store_true")
     a = sub.add_parser("add", help="start watching companies")
     a.add_argument("company", nargs="+")
     a.add_argument("--url", help="a job link from the company's careers site (for one company)")
@@ -2372,7 +2582,7 @@ def main():
         cmd = "setup"
         args.days, args.no_open = 1, False
     commands = {"search": cmd_search, "today": cmd_today, "add": cmd_add, "find": cmd_find, "remove": cmd_remove,
-                "companies": cmd_companies, "skills": cmd_skills, "setup": cmd_setup, "install": cmd_install,
+                "companies": cmd_companies, "skills": cmd_skills, "resume": cmd_resume, "setup": cmd_setup, "install": cmd_install,
                 "uninstall": cmd_uninstall, "run": cmd_run, "watch": cmd_watch,
                 "test-notify": cmd_test_notify}
     try:
