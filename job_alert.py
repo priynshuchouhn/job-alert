@@ -18,7 +18,7 @@ Other commands
     remove <company> [...]             stop watching a company
     companies                          list the companies you watch
     skills                             the skills your matching jobs ask for, most wanted first
-    resume                             resumes written for each new job (resume setup, make, list)
+    resume                             your background for resumes, and the resumes written (setup, make, list)
     setup                              answer the setup questions again
     setup --role 1 --exp fresher --loc india --college "..." --companies "Google, Amazon" --background yes
                                        the same, in one line
@@ -43,12 +43,15 @@ import pathlib
 import platform
 import random
 import re
+import secrets
 import shutil
+import socket
 import sqlite3
 import ssl
 import string
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -1338,8 +1341,9 @@ h2{font-size:17px;margin:0 0 8px}h2 small{font-weight:400;color:#5a6374;font-siz
 .t{font-weight:600}.meta{color:#5a6374;font-size:13px}
 .tag{display:inline-block;border-radius:4px;padding:0 6px;font-size:12px;margin-left:6px;background:#e6f2ea;color:#1d6a3a}
 .tag.y{background:#fbefdf;color:#86500f}
-a.b{display:inline-block;margin:6px 8px 0 0;padding:4px 11px;border-radius:6px;border:1px solid #c8d0db;
+a.b,button.b{display:inline-block;margin:6px 8px 0 0;padding:4px 11px;border-radius:6px;border:1px solid #c8d0db;
     text-decoration:none;color:#1c2330;font-size:13px}
+form.r{display:inline}button.b{font-family:inherit;line-height:inherit;background:#fff;cursor:pointer}
 a.b.apply{background:#1d5dbd;border-color:#1d5dbd;color:#fff}
 .people{margin-top:10px;padding-top:8px;border-top:1px dashed #e1e5ea;font-size:13px;color:#5a6374}
 .none{color:#5a6374;font-size:14px}.err{color:#a3332b;font-size:14px}
@@ -1349,21 +1353,33 @@ details{margin-top:8px}summary{cursor:pointer;color:#5a6374}
 """
 
 
-def _resume_html(url):
+def _resume_button(url, label):
+    """Sends the click to the helper (see "Generate resume" below). Needs no JavaScript."""
+    return (f'<form class="r" method="post" target="_blank" action="{html.escape(helper_url("job", job_key(url)))}">'
+            f'<button class="b">{label}</button></form>')
+
+
+def _resume_html(url, link=None):
+    """link: how to link to a file. The alerts page opens the files directly."""
     e = html.escape
     r = RESUMES.get(url)
     if not r:
-        return ""
+        return _resume_button(url, "Generate resume") if RESUME_BUTTONS else ""
     if r["status"] == "ready":
-        link = lambda p, label: (f'<a class="b" href="{e(pathlib.Path(p).as_uri())}" target="_blank">{label}</a>'
-                                 if p and os.path.exists(p) else "")
-        files = link(r["pdf"], "Resume (PDF)") + link(r["docx"], "Edit in Word")
+        link = link or (lambda p: pathlib.Path(p).as_uri())
+        files = "".join(f'<a class="b" href="{e(link(p))}" target="_blank">{label}</a>'
+                        for p, label in ((r["pdf"], "Resume (PDF)"), (r["docx"], "Edit in Word")) if p and os.path.exists(p))
+        if not files and RESUME_BUTTONS:   # the student deleted them
+            return _resume_button(url, "Generate resume")
         total = len(r["matched"]) + len(r["missing"])
         gaps = (f'<div class="meta">Resume has {len(r["matched"])} of the {total} skills this job names.'
                 + (f' Not on it: {e(", ".join(r["missing"]))}.' if r["missing"] else "") + "</div>" if total else "")
         return files + gaps
-    return ('<div class="meta">' + ("Your resume for this job is being written." if r["status"] == "waiting" else
-                                    f'No resume for this job: {e(r["error"] or "it could not be written")}.') + "</div>")
+    if r["status"] == "waiting":
+        return (_resume_button(url, "Resume: see progress") if RESUME_BUTTONS else
+                '<div class="meta">Your resume for this job is being written.</div>')
+    return ((_resume_button(url, "Try the resume again") if RESUME_BUTTONS else "")
+            + f'<div class="meta">No resume yet: {e(r["error"] or "it could not be written")}.</div>')
 
 
 def _job_html(j, profile):
@@ -1386,6 +1402,7 @@ def _people_html(people):
 
 
 RESUMES = {}   # job url -> its resume, refreshed each time a page is written
+RESUME_BUTTONS = False   # only the alerts page has them: the helper looks jobs up in the saved alerts
 
 
 def write_results_html(path, heading, subtitle, blocks, profile, notice=""):
@@ -1421,8 +1438,12 @@ def write_results_html(path, heading, subtitle, blocks, profile, notice=""):
         parts.append(_people_html(b["people"]) + "</section>")
     parts.append("</main></body></html>")
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w", encoding="utf-8") as f:
+    # Written aside, then swapped in: the helper and a background check can both be writing this page.
+    tmp = f"{path}.{os.getpid()}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        os.chmod(tmp, 0o600)   # the resume buttons hold the helper's key
         f.write("".join(parts))
+    os.replace(tmp, path)
 
 
 def stale_companies(companies, state):
@@ -1457,6 +1478,16 @@ def warn_stale(cfg, stale, state):
 
 
 def write_alerts_html(state, profile, stale=()):
+    global RESUME_BUTTONS
+    try:
+        RESUME_BUTTONS = (resume_settings(load_config())["enabled"] and os.path.exists(resume.DB_PATH)
+                          and not resume.missing_sections(resume.load_answers()))
+        _write_alerts_html(state, profile, stale)
+    finally:
+        RESUME_BUTTONS = False
+
+
+def _write_alerts_html(state, profile, stale):
     by_company = []
     for a in reversed(state["alerts"]):
         by_company.append({"name": f"{a['company']} - {a['when']}", "label": "",
@@ -1982,6 +2013,7 @@ def cmd_search(args, cfg):
 
 
 def cmd_run(args, cfg):
+    start_helper()
     if not cfg["companies"]:
         log("No companies to check. Run setup first.")
         return
@@ -2040,7 +2072,8 @@ SOFT_SKILLS = {name for name, category, _ in SKILL_RES if category in ("Engineer
 
 
 def resume_settings(cfg):
-    return dict({"enabled": True, "model": resume.DEFAULT_MODEL, "max_per_day": resume.MAX_PER_DAY},
+    # auto: write one for every new job. Off, so nothing is spent until the student clicks "Generate resume".
+    return dict({"enabled": True, "auto": False, "model": resume.DEFAULT_MODEL, "max_per_day": resume.MAX_PER_DAY},
                 **(cfg.get("resume") or {}))
 
 
@@ -2058,7 +2091,8 @@ def queue_resumes(cfg, company, jobs):
     """Resumes are an extra: a problem with them is logged and never stops the job alerts."""
     try:
         # Off until the student has given their background.
-        if resume_settings(cfg)["enabled"] and os.path.exists(resume.DB_PATH) and resume.load_answers():
+        settings = resume_settings(cfg)
+        if settings["enabled"] and settings["auto"] and os.path.exists(resume.DB_PATH) and resume.load_answers():
             resume.queue(company, jobs)
     except (sqlite3.Error, OSError, ValueError) as e:
         log(f"(resumes: {e})")
@@ -2068,7 +2102,7 @@ def make_resumes(cfg, state):
     """Writes the waiting resumes and tells the student. True if something changed."""
     settings = resume_settings(cfg)
     try:
-        if not settings["enabled"] or not any(r["status"] == "waiting" for r in resume.by_url().values()):
+        if not settings["enabled"] or not settings["auto"] or not any(r["status"] == "waiting" for r in resume.by_url().values()):
             return False
         done, failed, problem = resume.work(find_skills, settings["model"], max_per_day=settings["max_per_day"],
                                             soft=SOFT_SKILLS, top=top_skills(cfg))
@@ -2089,6 +2123,230 @@ def make_resumes(cfg, state):
             state["resume_warned"] = _today()
             send_notice(cfg, "Resumes are on hold", f"{problem[:1].upper()}{problem[1:]}.", "")
     return bool(done or failed or problem)
+
+
+# --------------------------------------------------------------------------- #
+# "Generate resume" on the alerts page. A page opened from a file can't run
+# anything, so the button sends the click to a small helper on this computer.
+# It listens on 127.0.0.1 only (nothing else on the network can reach it), and
+# every address holds a random key, so other websites can't use it.
+# --------------------------------------------------------------------------- #
+HELPER_PATH = os.path.join(DATA_DIR, "helper.json")
+WORKING, WORK_LOCK, PAGE_LOCK = set(), threading.Lock(), threading.Lock()
+
+
+def job_key(url):
+    return hashlib.sha256(url.encode()).hexdigest()[:20]
+
+
+def helper_info():
+    info = load_json(HELPER_PATH, {})
+    if not (info.get("port") and info.get("key")):
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))   # any free port; kept from then on
+            info = {"port": s.getsockname()[1], "key": secrets.token_urlsafe(24)}
+        os.makedirs(DATA_DIR, exist_ok=True)
+        with os.fdopen(os.open(HELPER_PATH, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+            json.dump(info, f)
+    return info
+
+
+def helper_url(*parts):
+    info = helper_info()
+    return f"http://127.0.0.1:{info['port']}/{info['key']}/" + "/".join(parts)
+
+
+def helper_running():
+    try:
+        socket.create_connection(("127.0.0.1", helper_info()["port"]), timeout=1).close()
+        return True
+    except OSError:
+        return False
+
+
+def start_helper():
+    """Windows and Linux. On a Mac, launchd keeps it running (see cmd_install)."""
+    if platform.system() == "Darwin" or helper_running():
+        return
+    script = os.path.join(DATA_DIR, "app", "job_alert.py")
+    if os.path.exists(script):
+        how = ({"creationflags": 0x00000008 | 0x00000200} if platform.system() == "Windows"   # detached, own group
+               else {"start_new_session": True})
+        subprocess.Popen([sys.executable, script, "serve"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, cwd=os.path.dirname(script), **how)
+
+
+def find_alert(key):
+    """(company, job) for a button on the alerts page."""
+    for a in reversed(load_state()["alerts"]):
+        if job_key(a["job"]["url"]) == key:
+            job = dict(a["job"])
+            if not job.get("desc"):   # alerts from before descriptions were saved
+                con = skills_db()
+                row = con.execute("SELECT description FROM jobs WHERE url=? AND description<>''", (job["url"],)).fetchone()
+                con.close()
+                job["desc"] = row[0] if row else ""
+            return a["company"], job
+    return None, None
+
+
+def start_resume(company, job):
+    """Starts writing, unless it's already done or under way: clicking twice must not pay twice."""
+    url = job["url"]
+    with WORK_LOCK:
+        r = resume.by_url().get(url)
+        if url in WORKING or (r and r["status"] == "ready" and r["pdf"] and os.path.exists(r["pdf"])) or not job.get("desc"):
+            return
+        resume.queue(company, [job], again=True)
+        settings = resume_settings(load_config())
+        if resume.made_today() + len(WORKING) >= settings["max_per_day"]:
+            resume.give_up(f"you've reached today's limit of {settings['max_per_day']} resumes", url)
+            return
+        WORKING.add(url)
+    threading.Thread(target=_write_resume, args=(company, job), daemon=True).start()
+
+
+def _write_resume(company, job):
+    url, done = job["url"], []
+    try:
+        cfg = load_config()
+        done, _, problem = resume.work(find_skills, resume_settings(cfg)["model"], urls=[url],
+                                       soft=SOFT_SKILLS, top=top_skills(cfg))
+        if not done:
+            resume.give_up(problem or resume.by_url()[url]["error"] or "it could not be written", url)
+    except Exception as e:
+        log(f"(resumes: {type(e).__name__}: {e})")
+        resume.give_up("something went wrong; see log.txt", url)
+    finally:
+        WORKING.discard(url)
+    try:
+        for r in done:
+            log(f"Resume ready: {r['title']} at {r['company']} (${r['cost']:.3f}) {r['pdf']}")
+            send_notice(cfg, f"Resume ready: {r['company']}", f"{r['title']}. Check it, then apply.",
+                        "Open alerts.html for the resume and apply link.", url)
+        with PAGE_LOCK:
+            cfg, state = load_config(), load_state()
+            write_alerts_html(state, cfg["profile"], stale_companies(cfg["companies"], state))
+    except Exception as e:
+        log(f"(resumes: {type(e).__name__}: {e})")
+
+
+def _progress_page(key, company, job):
+    """What a click on the button shows: progress, then the files."""
+    global RESUME_BUTTONS
+    e, url = html.escape, job["url"]
+    working = url in WORKING
+    with PAGE_LOCK:
+        RESUMES.clear()
+        RESUMES.update(resume.by_url())
+        if working:
+            body = "<p>Writing your resume. This usually takes one to two minutes, and this page updates by itself.</p>"
+        elif not job.get("desc"):
+            body = "<div class='err'>This job's description wasn't saved, so a resume can't be matched to it.</div>"
+        else:
+            RESUME_BUTTONS = True
+            body = _resume_html(url, lambda p: helper_url("file", key + os.path.splitext(p)[1])).replace(
+                ' target="_blank" action', " action")
+            RESUME_BUTTONS = False
+            if RESUMES.get(url, {}).get("status") == "ready":
+                body = "<p>Your resume is ready. Read it before you send it.</p>" + body
+    return (f"<!DOCTYPE html><html lang='en'><head><meta charset='utf-8'>"
+            f"<meta name='viewport' content='width=device-width,initial-scale=1'>"
+            + ("<meta http-equiv='refresh' content='3'>" if working else "")
+            + f"<title>{'Writing...' if working else 'Resume'} - {e(company)}</title><style>{CSS}</style></head><body><main>"
+            f"<h1>{e(job['title'])}</h1><p class='sub'>{e(company)}</p><section><div class='job'>{body}"
+            f"<a class='b apply' href='{e(url)}' target='_blank' rel='noopener noreferrer'>Apply</a></div></section>"
+            f"</main></body></html>")
+
+
+def _helper_handler(info):
+    from http.server import BaseHTTPRequestHandler
+
+    class Handler(BaseHTTPRequestHandler):
+        timeout = 30
+
+        def log_message(self, *args):
+            pass
+
+        def reply(self, code, body=b"", kind="text/html; charset=utf-8", **headers):
+            self.send_response(code)
+            for k, v in dict({"Content-Type": kind, "Content-Length": str(len(body)), "Cache-Control": "no-store",
+                              "Referrer-Policy": "no-referrer", "X-Frame-Options": "DENY",
+                              "X-Content-Type-Options": "nosniff"},
+                             **{k.replace("_", "-"): v for k, v in headers.items()}).items():
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(body)
+
+        def target(self):
+            """(what, name) if the request is one of ours, else replies 404."""
+            parts = self.path.strip("/").split("/")
+            own = f"127.0.0.1:{info['port']}"
+            # The Host check stops a website that points its own name at this computer.
+            if (self.headers.get("Host") == own and self.headers.get("Origin", "null") in ("null", f"http://{own}")
+                    and len(parts) == 3 and secrets.compare_digest(parts[0].encode(), info["key"].encode())):
+                return parts[1], parts[2]
+            self.reply(404, b"Not found")
+            return None, None
+
+        def do_POST(self):
+            what, name = self.target()
+            if what is None:
+                return
+            company, job = find_alert(name) if what == "job" else (None, None)
+            if not job:
+                return self.reply(404, b"This job is no longer in your alerts.")
+            start_resume(company, job)
+            self.reply(303, Location=f"/{info['key']}/job/{name}")
+
+        def do_GET(self):
+            what, name = self.target()
+            if what is None:
+                return
+            key, ext = os.path.splitext(name)
+            company, job = find_alert(key)
+            if not job:
+                return self.reply(404, b"This job is no longer in your alerts.")
+            if what == "job" and not ext:
+                return self.reply(200, _progress_page(key, company, job).encode(),
+                                  Content_Security_Policy="default-src 'none'; style-src 'unsafe-inline'; form-action 'self'")
+            path = (resume.by_url().get(job["url"]) or {}).get(ext[1:]) if what == "file" and ext in (".pdf", ".docx") else None
+            if not path or not os.path.exists(path):
+                return self.reply(404, b"Not found")
+            with open(path, "rb") as f:
+                data = f.read()
+            how = "inline" if ext == ".pdf" else "attachment"
+            self.reply(200, data, "application/pdf" if ext == ".pdf" else "application/octet-stream",
+                       Content_Disposition=f'{how}; filename="{os.path.basename(path)}"')
+
+    return Handler
+
+
+def cmd_serve(args, cfg):
+    """The helper. Started by the background setup, not by hand."""
+    from http.server import ThreadingHTTPServer
+    info = helper_info()
+    files = [os.path.abspath(__file__), os.path.abspath(resume.__file__)]
+    version = lambda: [os.path.getmtime(f) for f in files]
+    started = version()
+
+    class Server(ThreadingHTTPServer):
+        daemon_threads = True
+
+        def service_actions(self):
+            # Stop after an update (the new version gets started) or an uninstall.
+            if not WORKING and (not os.path.exists(HELPER_PATH) or version() != started):
+                threading.Thread(target=self.shutdown, daemon=True).start()
+
+    try:
+        server = Server(("127.0.0.1", info["port"]), _helper_handler(info))
+    except OSError as e:
+        log(f"(resume button: {e})")
+        return
+    if not resume_settings(cfg)["auto"] and os.path.exists(resume.DB_PATH):
+        # Left over from a restart. The student can click again; don't spend money unasked.
+        resume.give_up("it was interrupted")
+    server.serve_forever(poll_interval=5)
 
 
 def _ask_list(prompt):
@@ -2446,6 +2704,7 @@ def cmd_setup(args, cfg):
 # downloaded folder is moved, and so macOS lets the background job read it.
 # --------------------------------------------------------------------------- #
 PLIST = os.path.expanduser("~/Library/LaunchAgents/com.jobalert.check.plist")
+HELPER_PLIST = os.path.expanduser("~/Library/LaunchAgents/com.jobalert.helper.plist")
 TASK = "JobAlert"
 
 
@@ -2459,31 +2718,36 @@ def cmd_install(args, cfg):
         resume.sync_env()
         if os.path.exists(os.path.join(HERE, "companies.json")):
             shutil.copy2(os.path.join(HERE, "companies.json"), os.path.join(app, "companies.json"))
+    helper_info()
     mins = min(59, max(10, int(cfg.get("check_every_minutes", 30))))
     system = platform.system()
     # A stable path (e.g. /opt/homebrew/bin/python3) survives Python upgrades better.
     py = sys.executable if system == "Windows" else (shutil.which("python3") or sys.executable)
     if system == "Darwin":
-        plist = f"""<?xml version="1.0" encoding="UTF-8"?>
+        ok, r = True, None
+        for path, label, what, when in (
+                (PLIST, "com.jobalert.check", "run",
+                 f"<key>StartInterval</key><integer>{mins * 60}</integer>\n  <key>RunAtLoad</key><false/>"),
+                (HELPER_PLIST, "com.jobalert.helper", "serve", "<key>KeepAlive</key><true/>\n  <key>RunAtLoad</key><true/>")):
+            plist = f"""<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
-  <key>Label</key><string>com.jobalert.check</string>
+  <key>Label</key><string>{label}</string>
   <key>ProgramArguments</key><array>
-    <string>{html.escape(py)}</string><string>{html.escape(script)}</string><string>run</string>
+    <string>{html.escape(py)}</string><string>{html.escape(script)}</string><string>{what}</string>
   </array>
-  <key>StartInterval</key><integer>{mins * 60}</integer>
-  <key>RunAtLoad</key><false/>
+  {when}
   <key>WorkingDirectory</key><string>{html.escape(app)}</string>
   <key>StandardOutPath</key><string>{html.escape(os.path.join(DATA_DIR, 'background.txt'))}</string>
   <key>StandardErrorPath</key><string>{html.escape(os.path.join(DATA_DIR, 'background.txt'))}</string>
 </dict></plist>
 """
-        os.makedirs(os.path.dirname(PLIST), exist_ok=True)
-        subprocess.run(["launchctl", "unload", PLIST], capture_output=True)
-        with open(PLIST, "w", encoding="utf-8") as f:
-            f.write(plist)
-        r = subprocess.run(["launchctl", "load", "-w", PLIST], capture_output=True, text=True)
-        ok = r.returncode == 0
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            subprocess.run(["launchctl", "unload", path], capture_output=True)
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(plist)
+            r = subprocess.run(["launchctl", "load", "-w", path], capture_output=True, text=True)
+            ok = ok and r.returncode == 0
     elif system == "Windows":
         pyw = os.path.join(os.path.dirname(py), "pythonw.exe")
         exe = pyw if os.path.exists(pyw) else py
@@ -2497,6 +2761,10 @@ def cmd_install(args, cfg):
         r = subprocess.run(["crontab", "-"], input="\n".join(lines + [line]) + "\n", capture_output=True, text=True)
         ok = r.returncode == 0
     if ok:
+        start_helper()
+        if cfg.get("profile"):   # so the page has the resume buttons straight away
+            state = load_state()
+            write_alerts_html(state, cfg["profile"], stale_companies(cfg.get("companies") or [], state))
         print(f"   Done. Your computer will check every {mins} minutes while it's on, "
               f"and pop up an alert for new jobs.")
         print(f"   Every alert is also saved in {ALERTS_HTML}")
@@ -2508,9 +2776,10 @@ def cmd_install(args, cfg):
 def cmd_uninstall(args, cfg):
     system = platform.system()
     if system == "Darwin":
-        subprocess.run(["launchctl", "unload", PLIST], capture_output=True)
-        if os.path.exists(PLIST):
-            os.remove(PLIST)
+        for path in (PLIST, HELPER_PLIST):
+            subprocess.run(["launchctl", "unload", path], capture_output=True)
+            if os.path.exists(path):
+                os.remove(path)
     elif system == "Windows":
         subprocess.run(["schtasks", "/Delete", "/F", "/TN", TASK], capture_output=True)
     else:
@@ -2518,6 +2787,8 @@ def cmd_uninstall(args, cfg):
         if cur.returncode == 0:
             lines = [l for l in cur.stdout.splitlines() if "# job-alert" not in l]
             subprocess.run(["crontab", "-"], input="\n".join(lines) + "\n", capture_output=True, text=True)
+    if os.path.exists(HELPER_PATH):
+        os.remove(HELPER_PATH)   # the helper stops when this is gone
     print("Background checks stopped.")
 
 
@@ -2554,7 +2825,7 @@ def main():
     st.add_argument("--no-open", action="store_true", help="don't open the results in the browser")
     sub.add_parser("skills", help="skills your matching jobs ask for, most wanted first").add_argument(
         "--no-open", action="store_true", help="don't open the page in the browser")
-    rs = sub.add_parser("resume", help="resumes written for each new job")
+    rs = sub.add_parser("resume", help="your background for resumes, and the resumes written")
     rs.add_argument("what", nargs="?", default="status",
                     choices=["status", "setup", "make", "list", "import", "export"],
                     help="setup [part]: answer questions about your background; make <job>: write one now")
@@ -2566,7 +2837,7 @@ def main():
     a.add_argument("--url", help="a job link from the company's careers site (for one company)")
     sub.add_parser("find", help="look a company up without changing anything").add_argument("company", nargs="+")
     sub.add_parser("remove").add_argument("company", nargs="+")
-    for name in ("companies", "install", "uninstall", "run", "watch", "test-notify"):
+    for name in ("companies", "install", "uninstall", "run", "watch", "serve", "test-notify"):
         sub.add_parser(name)
     args = parser.parse_args()
     cfg = load_config()
@@ -2583,7 +2854,7 @@ def main():
         args.days, args.no_open = 1, False
     commands = {"search": cmd_search, "today": cmd_today, "add": cmd_add, "find": cmd_find, "remove": cmd_remove,
                 "companies": cmd_companies, "skills": cmd_skills, "resume": cmd_resume, "setup": cmd_setup, "install": cmd_install,
-                "uninstall": cmd_uninstall, "run": cmd_run, "watch": cmd_watch,
+                "uninstall": cmd_uninstall, "run": cmd_run, "watch": cmd_watch, "serve": cmd_serve,
                 "test-notify": cmd_test_notify}
     try:
         commands[cmd](args, cfg)

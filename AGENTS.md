@@ -56,11 +56,14 @@ First check the version with `python3 --version` (Windows: `py -3 --version`). I
 
 Settings and history live in `~/.job-alert/` (`config.json`, `state.json`, `log.txt`, and `skills.db`, a SQLite file with matching jobs, their skills and each day's ranking).
 
-Resumes (`resume.py`) need `OPENROUTER_API_KEY` in a `.env` file in this folder, and at least contact, experience, skills and education. Answers are in `~/.job-alert/resume.db`. Run `install` after changing the key or the code, because the background checks use their own copy. Optional settings go under `"resume"` in `config.json`: `enabled`, `model`, `max_per_day`.
+Resumes (`resume.py`) need `OPENROUTER_API_KEY` in a `.env` file in this folder, and at least contact, experience, skills and education. Answers are in `~/.job-alert/resume.db`. Run `install` after changing the key or the code, because the background checks use their own copy. Optional settings go under `"resume"` in `config.json`: `enabled`, `model`, `max_per_day`, and `auto` (write one for every new job; off by default, so nothing is spent until the student clicks **Generate resume** in `alerts.html`).
+
+That button sends the click to a helper (`job_alert.py serve`) on 127.0.0.1. Its port and key are in `~/.job-alert/helper.json`. `install` starts it. If the button opens a page that can't be reached, run `install` again.
 
 ## Don'ts
 
 - Don't put anything in the resume answers that the student hasn't confirmed, and don't loosen the checks in `resume.py` that drop unsupported claims.
+- Don't click **Generate resume** or run `resume make` for the student without asking: each one costs them money. Don't remove the helper's key, Host or Origin checks, or let it listen on anything but 127.0.0.1.
 - Don't ask for the OpenRouter key in chat, print it, or commit `.env`. This repository may be public, so never add the student's details to it either.
 
 - Don't scrape LinkedIn or collect people's details. The script only builds LinkedIn search links that the student opens while signed in.

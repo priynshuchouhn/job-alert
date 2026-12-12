@@ -57,15 +57,16 @@ It covers matching jobs from the last 30 days and is ranked again on the first c
 
 ## A resume for each job (optional)
 
-Job Alert can write a one-page resume for every new matching job, as a PDF to send and a Word file to edit. You get a second alert when it's ready. It never applies for you.
+Click **Generate resume** under a job in `alerts.html` and Job Alert writes a one-page resume for it, as a PDF to send and a Word file to edit. It takes a minute or two. Nothing is written, or paid for, until you click. It never applies for you.
 
 1. Get a key from [openrouter.ai](https://openrouter.ai/keys) and add some credit. Expect roughly $0.10 to $0.20 a resume with the default model.
 2. Make a file called `.env` in this folder with this line: `OPENROUTER_API_KEY=your-key-here`. Don't share this file.
 3. Run `python3 job_alert.py resume setup` and answer the questions about your work, projects, skills and education. You only do this once.
-4. Run `python3 job_alert.py install` so the background checks use them.
+4. Run `python3 job_alert.py install`. This adds the buttons and starts a small helper that receives your clicks. Only this computer can reach it.
 
 Resumes are saved in the `Job Alert Resumes` folder in your home folder, and linked from `alerts.html`.
 
+- **Want one for every new job instead?** Add `"resume": {"auto": true}` to `config.json` in the `.job-alert` folder.
 - **What gets sent:** your work history, projects, skills and the job description go to the AI model through OpenRouter. Your name, email, phone and links don't; they're added on your computer.
 - **What gets checked:** numbers, tools and product names must appear in your own answers, or the line is thrown out. Wording can still overstate things, so read each resume before you send it.
 - **Skills you don't have** are never added. They're listed next to the job instead.

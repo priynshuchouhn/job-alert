@@ -801,6 +801,23 @@ def queue(company, jobs, again=False):
     con.close()
 
 
+def made_today():
+    midnight = int(datetime.now().replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
+    con = db()
+    n = con.execute("SELECT COUNT(*) FROM resumes WHERE made >= ?", (midnight,)).fetchone()[0]
+    con.close()
+    return n
+
+
+def give_up(error, url=None):
+    """Marks one waiting resume as failed, or all of them."""
+    con = db()
+    with con:
+        con.execute("UPDATE resumes SET status='failed', error=? WHERE status='waiting' AND (? IS NULL OR url=?)",
+                    (error, url, url))
+    con.close()
+
+
 def work(find_skills, model=DEFAULT_MODEL, limit=5, ask=ask_model, urls=None, max_per_day=MAX_PER_DAY, soft=(),
          top=()):
     """Drafts waiting resumes. soft: skills too general to count. top: skills most wanted
@@ -814,14 +831,12 @@ def work(find_skills, model=DEFAULT_MODEL, limit=5, ask=ask_model, urls=None, ma
         return done, failed, "no OPENROUTER_API_KEY in .env"
     con = db()
     try:
-        midnight = int(datetime.now().replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
-        today = con.execute("SELECT COUNT(*) FROM resumes WHERE made >= ?", (midnight,)).fetchone()[0]
         rows = con.execute("SELECT url, company, title, location, description, tries FROM resumes "
                            "WHERE status='waiting' ORDER BY queued DESC").fetchall()
         if urls is not None:
             rows = [x for x in rows if x[0] in urls]
         else:
-            rows = rows[:max(0, min(limit, max_per_day - today))]
+            rows = rows[:max(0, min(limit, max_per_day - made_today()))]
         for url, company, title, location, description, tries in rows:
             job = {"url": url, "company": company, "title": title, "location": location, "description": description}
             try:
