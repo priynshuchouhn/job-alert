@@ -4,11 +4,9 @@
   "companies": [
     {"name": "Amazon", "aliases": ["AWS", "Amazon Web Services", "Amazon India"], "url": "https://www.amazon.jobs"},
     {"name": "Google", "aliases": ["Alphabet", "Google India", "Google Cloud"], "url": "https://www.google.com/about/careers/applications/"},
-
     {"name": "JPMorgan Chase", "aliases": ["JPMorgan", "JP Morgan", "J.P. Morgan", "JPMC", "Chase"], "url": "https://jpmc.fa.oraclecloud.com/hcmUI/CandidateExperience/en/sites/CX_1001"},
     {"name": "Oracle", "aliases": ["Oracle India", "OCI"], "url": "https://eeho.fa.us2.oraclecloud.com/hcmUI/CandidateExperience/en/sites/CX_45001"},
     {"name": "Texas Instruments", "aliases": ["TI"], "url": "https://edbz.fa.us2.oraclecloud.com/hcmUI/CandidateExperience/en/sites/CX"},
-
     {"name": "NVIDIA", "url": "https://nvidia.wd5.myworkdayjobs.com/NVIDIAExternalCareerSite"},
     {"name": "Salesforce", "aliases": ["Slack", "Tableau", "MuleSoft"], "url": "https://salesforce.wd12.myworkdayjobs.com/External_Career_Site"},
     {"name": "Adobe", "url": "https://adobe.wd5.myworkdayjobs.com/external_experienced"},
@@ -58,7 +56,6 @@
     {"name": "Postman", "url": "https://postman.wd108.myworkdayjobs.com/careers"},
     {"name": "BrowserStack", "url": "https://browserstack.wd3.myworkdayjobs.com/External"},
     {"name": "Uniphore", "url": "https://uniphore.wd503.myworkdayjobs.com/Uniphore"},
-
     {"name": "Stripe", "url": "https://job-boards.greenhouse.io/stripe"},
     {"name": "Databricks", "url": "https://job-boards.greenhouse.io/databricks"},
     {"name": "Rubrik", "url": "https://job-boards.greenhouse.io/rubrik"},
@@ -90,25 +87,21 @@
     {"name": "Harness", "url": "https://job-boards.greenhouse.io/harnessinc"},
     {"name": "Glean", "url": "https://job-boards.greenhouse.io/gleanwork"},
     {"name": "Arcesium", "url": "https://job-boards.greenhouse.io/arcesiumllc"},
-
     {"name": "CRED", "url": "https://jobs.lever.co/cred"},
     {"name": "Meesho", "url": "https://jobs.lever.co/meesho"},
     {"name": "Paytm", "url": "https://jobs.lever.co/paytm"},
     {"name": "Palantir", "url": "https://jobs.lever.co/palantir"},
     {"name": "Mindtickle", "url": "https://jobs.lever.co/mindtickle"},
     {"name": "Fi Money", "aliases": ["Fi", "epiFi"], "url": "https://jobs.lever.co/epifi"},
-
     {"name": "Notion", "url": "https://jobs.ashbyhq.com/notion"},
     {"name": "OpenAI", "url": "https://jobs.ashbyhq.com/openai"},
     {"name": "Plaid", "url": "https://jobs.ashbyhq.com/plaid"},
     {"name": "Snowflake", "url": "https://jobs.ashbyhq.com/snowflake"},
     {"name": "Atlan", "url": "https://jobs.ashbyhq.com/atlan"},
-
     {"name": "Swiggy", "aliases": ["Instamart"], "url": "https://jobs.smartrecruiters.com/swiggy"},
     {"name": "PhonePe", "url": "https://jobs.smartrecruiters.com/PHONEPELIMITED"},
     {"name": "Freshworks", "url": "https://jobs.smartrecruiters.com/freshworks"},
     {"name": "Grab", "url": "https://jobs.smartrecruiters.com/grab"},
-
     {"name": "Microsoft", "careers": "https://careers.microsoft.com"},
     {"name": "Meta", "aliases": ["Facebook", "Instagram", "WhatsApp"], "careers": "https://www.metacareers.com/jobs"},
     {"name": "Apple", "careers": "https://jobs.apple.com/en-in/search"},

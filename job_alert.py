@@ -17,6 +17,7 @@ Other commands
     find <company>                     look a company up (changes nothing)
     remove <company> [...]             stop watching a company
     companies                          list the companies you watch
+    skills                             the skills your matching jobs ask for, most wanted first
     setup                              answer the setup questions again
     setup --role 1 --exp fresher --loc india --college "..." --companies "Google, Amazon" --background yes
                                        the same, in one line
@@ -32,6 +33,8 @@ Needs Python 3.8+ and nothing else.
 
 import argparse
 import difflib
+import gzip
+import hashlib
 import html
 import json
 import os
@@ -40,6 +43,7 @@ import platform
 import random
 import re
 import shutil
+import sqlite3
 import ssl
 import string
 import subprocess
@@ -63,16 +67,30 @@ CONFIG_PATH = os.path.join(DATA_DIR, "config.json")
 STATE_PATH = os.path.join(DATA_DIR, "state.json")
 RESULTS_HTML = os.path.join(DATA_DIR, "results.html")
 ALERTS_HTML = os.path.join(DATA_DIR, "alerts.html")
+SKILLS_HTML = os.path.join(DATA_DIR, "skills.html")
+SKILLS_DB = os.path.join(DATA_DIR, "skills.db")
 LOG_PATH = os.path.join(DATA_DIR, "log.txt")
 REMOTE_DIRECTORY = os.path.join(DATA_DIR, "companies.remote.json")
 
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
 TIMEOUT = 30
-WORKDAY_GAP = 4.0           # seconds between Workday requests; Workday blocks fast clients
+WORKDAY_GAP = 4.0           # seconds between Workday requests
 WORKDAY_MAX_PAGES = 5       # 20 jobs a page, newest first
-MAX_DETAIL_FETCHES = 12     # per company per check, to read "X+ years" from descriptions
+MAX_DETAIL_FETCHES = 12     # job descriptions downloaded per company per check
+MAX_DESC_CHARS = 20000      # of each description kept for the results and alerts pages
 ALERT_MAX_AGE_DAYS = 1      # for sites we only read the newest jobs of, alert on jobs this fresh
+WORKDAY_PAUSE_MINS = 60     # background checks leave a Workday server group alone this long after a refusal...
+WORKDAY_PAUSE_MAX_MINS = 180  # ...and longer each time it refuses again, up to this
+WORKDAY_CATCH_UP_DAYS = 7   # if a Workday company wasn't read for a while, look back up to this far
+STALE_HOURS = 24            # tell the student about companies that couldn't be read for this long
+STALE_REMIND_DAYS = 7       # ...and remind them this often
+SKILL_DAYS = 30             # rank skills over matching jobs posted in this many days
+SKILL_TOP = 10              # alert when a skill climbs into this many at the top
+SKILL_NEWS_DAYS = 7         # show skill news this long; no second "top" alert for a skill within it
+SKILL_KEEP_DAYS = 365       # keep jobs and old rankings in skills.db this long
+SEEN_KEEP_DAYS = 120        # forget a job this long after first seeing it, once it's off the site
+SEEN_MAX = 6000             # per careers site
 
 DEFAULT_CONFIG = {
     "profile": {},
@@ -201,9 +219,20 @@ def has_words(text, phrase):
 
 def html_to_text(s):
     s = re.sub(r"(?is)<(script|style).*?</\1>", " ", s or "")
+    s = re.sub(r"(?i)<li\b[^>]*>", "\n\u2022 ", s)
     s = re.sub(r"(?i)<br\s*/?>|</p>|</li>|</div>|</h\d>", "\n", s)
     s = re.sub(r"<[^>]+>", " ", s)
     return re.sub(r"[ \t\r\f\v]+", " ", html.unescape(s)).strip()
+
+
+def tidy_desc(text):
+    """A description as readable plain text: no stray blank lines, not endlessly long."""
+    t = "\n".join(line.strip() for line in (text or "").replace("\xa0", " ").splitlines())
+    t = re.sub(r"\u2022\s*\n\s*", "\u2022 ", t)
+    t = re.sub(r"\n{3,}", "\n\n", t).strip()
+    if len(t) > MAX_DESC_CHARS:
+        t = t[:MAX_DESC_CHARS].rsplit(" ", 1)[0] + "...\n\n(Cut short. The full text is on the job page.)"
+    return t
 
 
 def slugify(s):
@@ -248,7 +277,8 @@ def min_years(text):
     return min(found) if found else None
 
 
-def mkjob(jid, title, location, url, posted=None, age_days=None, text=None):
+def mkjob(jid, title, location, url, posted=None, age_days=None, text=None, desc=None):
+    """text: what we look for "N+ years" in. desc: the description to show, if the job list has it."""
     if posted is not None:
         age_h, precision = max(0.0, (now_utc() - posted).total_seconds() / 3600), "time"
     elif age_days is not None:
@@ -256,7 +286,8 @@ def mkjob(jid, title, location, url, posted=None, age_days=None, text=None):
     else:
         age_h, precision = None, "time"
     return {"id": str(jid), "title": (title or "").strip(), "location": (location or "").strip(),
-            "url": url or "", "age_h": age_h, "precision": precision, "text": text}
+            "url": url or "", "age_h": age_h, "precision": precision, "text": text,
+            "desc": desc or ""}
 
 
 def age_label(j):
@@ -309,7 +340,9 @@ def ask_yes(prompt, default=True):
 # HTTP (standard library only; falls back to the system's curl if Python's
 # own certificates are missing, which happens with python.org installs on Mac)
 # --------------------------------------------------------------------------- #
-_state = {"curl": False, "last_workday": 0.0, "workday_blocked": False}
+WORKDAY_BUSY = "Workday asked us to slow down; trying again later"
+WORKDAY_CHALLENGE = "Workday's security check is refusing this script; trying again later"
+_state = {"curl": False, "last_workday": 0.0, "workday_blocked": {}}   # server group -> why
 
 
 def _via_urllib(url, method, data, headers):
@@ -318,7 +351,7 @@ def _via_urllib(url, method, data, headers):
         with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
             return r.status, r.read()
     except urllib.error.HTTPError as e:
-        return e.code, b""
+        return e.code, e.read()
 
 
 def _via_curl(url, method, data, headers):
@@ -335,17 +368,24 @@ def _via_curl(url, method, data, headers):
     return int(code or 0), body
 
 
+def _unzip(raw):
+    """We ask for gzip (job boards shrink about 10x). Check the bytes themselves, so this
+    works the same through urllib and curl, and for servers that ignore the request."""
+    return gzip.decompress(raw) if raw[:2] == b"\x1f\x8b" else raw
+
+
 def _is_cert_error(e):
     reason = getattr(e, "reason", e)
     return isinstance(reason, ssl.SSLCertVerificationError) or "CERTIFICATE_VERIFY_FAILED" in str(e)
 
 
-def http(url, method="GET", body=None, want="json", workday=False):
+def http(url, method="GET", body=None, want="json", workday=None):
+    """workday: the Workday server group (src["group"]), for Workday requests only."""
     host = urllib.parse.urlparse(url).netloc
-    if workday and _state["workday_blocked"]:
-        raise FetchError("Workday asked us to slow down; trying again at the next check")
+    if workday in _state["workday_blocked"]:
+        raise FetchError(_state["workday_blocked"][workday])
     data = json.dumps(body).encode() if body is not None else None
-    headers = {"User-Agent": UA, "Accept-Language": "en-US,en;q=0.9",
+    headers = {"User-Agent": UA, "Accept-Language": "en-US,en;q=0.9", "Accept-Encoding": "gzip",
                "Accept": "application/json" if want == "json" else "text/html,*/*"}
     if data is not None:
         headers["Content-Type"] = "application/json"
@@ -359,6 +399,7 @@ def http(url, method="GET", body=None, want="json", workday=False):
         try:
             fn = _via_curl if _state["curl"] else _via_urllib
             code, raw = fn(url, method, data, headers)
+            raw = _unzip(raw)
         except Exception as e:
             if not _state["curl"] and _is_cert_error(e) and shutil.which("curl"):
                 _state["curl"] = True
@@ -378,10 +419,13 @@ def http(url, method="GET", body=None, want="json", workday=False):
                 return json.loads(text)
             except ValueError:
                 raise FetchError(f"{host} sent back a page instead of job data (it may be blocking scripts)")
+        # Cloudflare, in front of some Workday server groups, answers scripts with a "prove
+        # you're a browser" page. We can't pass it and don't try to: we just leave that group alone.
+        challenge = workday and code in (403, 429, 503) and b"challenge-platform" in raw
+        if workday and (code == 429 or challenge):
+            _state["workday_blocked"][workday] = WORKDAY_CHALLENGE if challenge else WORKDAY_BUSY
+            raise FetchError(_state["workday_blocked"][workday])
         if code == 429:
-            if workday:
-                _state["workday_blocked"] = True
-                raise FetchError("Workday asked us to slow down; trying again at the next check")
             err = FetchError(f"{host} is rate-limiting us")
             time.sleep(5)
             continue
@@ -430,7 +474,9 @@ def detect_source(url):
                                  "https://company.wd1.myworkdayjobs.com/en-US/External")
             tenant, site = host.split(".")[0], parts[0]
             web = f"https://{host}/{locale + '/' if locale else ''}{site}"
-        return {"ats": "workday", "key": f"workday:{tenant}/{site}", "label": "Workday",
+        # Workday runs on separate server groups (wd1, wd5...). Some refuse scripts, others don't.
+        group = re.search(r"(?:^|\.)(wd\d+)\.", host)
+        return {"ats": "workday", "group": group.group(1) if group else host, "key": f"workday:{tenant}/{site}", "label": "Workday",
                 "api": f"https://{host}/wday/cxs/{tenant}/{site}", "web": web}
 
     if host.endswith("greenhouse.io"):
@@ -510,7 +556,7 @@ def fetch_workday(src, ctx):
     def get(offset, applied):
         return http(src["api"] + "/jobs", "POST",
                     {"appliedFacets": applied, "limit": 20, "offset": offset, "searchText": ""},
-                    workday=True)
+                    workday=src["group"])
 
     try:
         first = get(0, facets or {})
@@ -546,7 +592,7 @@ def fetch_workday(src, ctx):
 
 
 def detail_workday(src, job):
-    d = http(src["api"] + job["id"], workday=True)
+    d = http(src["api"] + job["id"], workday=src["group"])
     info = d.get("jobPostingInfo") or {}
     locs = [info.get("location") or ""] + list(info.get("additionalLocations") or [])
     return html_to_text(info.get("jobDescription")), " | ".join(l for l in locs if l)
@@ -571,12 +617,12 @@ def fetch_lever(src, ctx):
     for j in data if isinstance(data, list) else []:
         cats = j.get("categories") or {}
         locs = cats.get("allLocations") or [cats.get("location") or ""]
-        text = " ".join([j.get("descriptionPlain") or "", j.get("additionalPlain") or ""] +
-                        [f"{l.get('text', '')} {html_to_text(l.get('content'))}" for l in j.get("lists") or []])
+        lists = [f"{l.get('text', '')}\n{html_to_text(l.get('content'))}" for l in j.get("lists") or []]
+        text = "\n\n".join([j.get("descriptionPlain") or ""] + lists + [j.get("additionalPlain") or ""])
         created = j.get("createdAt")
         out.append(mkjob(j["id"], j.get("text"), ", ".join(l for l in locs if l), j.get("hostedUrl"),
                          posted=datetime.fromtimestamp(created / 1000, timezone.utc) if created else None,
-                         text=text))
+                         text=text, desc=text))
     return out
 
 
@@ -590,7 +636,8 @@ def fetch_ashby(src, ctx):
         if j.get("isRemote"):
             locs.append("Remote")
         out.append(mkjob(j["id"], j.get("title"), ", ".join(l for l in locs if l), j.get("jobUrl"),
-                         posted=parse_iso(j.get("publishedAt")), text=j.get("descriptionPlain") or ""))
+                         posted=parse_iso(j.get("publishedAt")), text=j.get("descriptionPlain") or "",
+                         desc=j.get("descriptionPlain")))
     return out
 
 
@@ -617,8 +664,8 @@ def fetch_smartrecruiters(src, ctx):
 def detail_smartrecruiters(src, job):
     d = http(f"https://api.smartrecruiters.com/v1/companies/{src['slug']}/postings/{job['id']}")
     sections = ((d.get("jobAd") or {}).get("sections") or {})
-    return " ".join(html_to_text((sections.get(k) or {}).get("text"))
-                    for k in ("jobDescription", "qualifications", "additionalInformation")), ""
+    return "\n\n".join(html_to_text((sections.get(k) or {}).get("text"))
+                       for k in ("jobDescription", "qualifications", "additionalInformation")), ""
 
 
 def fetch_amazon(src, ctx):
@@ -644,7 +691,10 @@ def fetch_amazon(src, ctx):
             ages.append(99 if days is None else days)
             out.append(mkjob(jid, j.get("title"), j.get("normalized_location") or j.get("location"),
                              "https://www.amazon.jobs" + (j.get("job_path") or ""), age_days=days,
-                             text=html_to_text(j.get("basic_qualifications"))))
+                             text=html_to_text(j.get("basic_qualifications")),
+                             desc="\n\n".join(f"{head}\n{html_to_text(j[k])}".strip() for head, k in (
+                                 ("", "description"), ("Basic qualifications", "basic_qualifications"),
+                                 ("Preferred qualifications", "preferred_qualifications")) if j.get(k))))
         if len(jobs) < 100 or (ages and min(ages) > ctx["days"]):
             break
     return out
@@ -681,6 +731,14 @@ def fetch_oracle(src, ctx):
     return out
 
 
+def detail_oracle(src, job):
+    finder = urllib.parse.quote(f'ById;Id="{job["id"]}",siteNumber={src["site"]}', safe=";=,")
+    items = http(f"https://{src['host']}/hcmRestApi/resources/latest/recruitingCEJobRequisitionDetails"
+                 f"?expand=all&onlyData=true&finder={finder}").get("items") or [{}]
+    return "\n\n".join(html_to_text(items[0][k]) for k in (
+        "ExternalDescriptionStr", "ExternalResponsibilitiesStr", "ExternalQualificationsStr") if items[0].get(k)), ""
+
+
 def _at(row, *idx):
     for i in idx:
         if not isinstance(row, list) or i >= len(row):
@@ -715,7 +773,9 @@ def fetch_google(src, ctx):
             quals = " ".join(x for x in (_at(r, 4, 1), _at(r, 19, 1)) if isinstance(x, str))
             job = mkjob(jid, title, " | ".join(locs),
                         f"https://www.google.com/about/careers/applications/jobs/results/{jid}-{slugify(title)}",
-                        posted=posted, text=html_to_text(quals))
+                        posted=posted, text=html_to_text(quals),
+                        desc="\n\n".join(f"{head}\n{html_to_text(_at(r, i, 1))}".strip() for head, i in (
+                            ("", 10), ("Responsibilities", 3), ("", 4)) if isinstance(_at(r, i, 1), str)))
             out.append(job)
             ages.append(99 if job["age_h"] is None else job["age_h"] / 24)
         if len(rows) < 20 or (ages and max(ages) > ctx["days"]):
@@ -727,7 +787,7 @@ FETCHERS = {"workday": fetch_workday, "greenhouse": fetch_greenhouse, "lever": f
             "ashby": fetch_ashby, "smartrecruiters": fetch_smartrecruiters,
             "oracle": fetch_oracle, "amazon": fetch_amazon, "google": fetch_google}
 DETAILS = {"workday": detail_workday, "greenhouse": detail_greenhouse,
-           "smartrecruiters": detail_smartrecruiters}
+           "smartrecruiters": detail_smartrecruiters, "oracle": detail_oracle}
 # Sites where we read every open job (so any job we haven't seen is new).
 FULL_BOARD = {"greenhouse", "lever", "ashby", "smartrecruiters"}
 
@@ -789,42 +849,125 @@ def country_hint(profile):
 
 
 def enrich(src, jobs, profile, state):
-    """Read descriptions (only for the few jobs that already match) to find
+    """Get descriptions (only for the few jobs that already match), to show them and to find
     'N+ years' and, for Workday's '3 Locations', the actual cities."""
-    need_years = LEVELS.get(profile.get("level") or "any", LEVELS["any"]).get("max_years") is not None
+    limit = 5 if src["ats"] == "workday" else MAX_DETAIL_FETCHES  # go easy on Workday
     fetches = 0
     for j in jobs:
+        text, j["text"] = j.get("text"), None
         ckey = f"{src['key']}|{j['id']}"
         cached = state["details"].get(ckey)
-        if cached:
+        if cached and "d" in cached:
+            j["min_years"], j["desc"] = cached.get("y"), cached["d"]
+            j["location"] = cached.get("loc") or j["location"]
+            continue
+        if src["ats"] in DETAILS and fetches < limit:
+            fetches += 1
+            try:
+                full, locs = DETAILS[src["ats"]](src, j)
+            except FetchError:
+                full, locs = "", ""
+            if full:
+                j["min_years"], j["desc"] = min_years(full), tidy_desc(full)
+                j["location"] = locs or j["location"]
+                state["details"][ckey] = {"y": j["min_years"], "loc": locs, "d": j["desc"], "t": int(time.time())}
+                continue
+        if cached:   # saved by an older version, without the description
             j["min_years"] = cached.get("y")
-            if cached.get("loc"):
-                j["location"] = cached["loc"]
-            continue
-        if j.get("text") is not None:
-            j["min_years"] = min_years(j["text"])
-            j["text"] = None
-            continue
-        multi = is_multi_location(j["location"])
-        limit = 5 if src["ats"] == "workday" else MAX_DETAIL_FETCHES  # Workday blocks heavy use
-        if not (need_years or multi) or src["ats"] not in DETAILS or fetches >= limit:
-            continue
-        try:
-            text, locs = DETAILS[src["ats"]](src, j)
-        except FetchError:
-            continue
-        fetches += 1
-        j["min_years"] = min_years(text)
-        if locs:
-            j["location"] = locs
-        state["details"][ckey] = {"y": j["min_years"], "loc": locs, "t": int(time.time())}
+            j["location"] = cached.get("loc") or j["location"]
+        else:
+            j["min_years"] = min_years(text)
+        j["desc"] = tidy_desc(j.get("desc") or text)
 
 
 def company_urls(c):
     return list(c.get("urls") or ([c["url"]] if c.get("url") else []))
 
 
-def check_source(src, profile, days, state, only_new):
+def is_workday(company):
+    for url in company_urls(company):
+        try:
+            if detect_source(url)["ats"] == "workday":
+                return True
+        except ValueError:
+            pass
+    return False
+
+
+def is_paused(company):
+    """True if every careers site of the company is on a Workday server group that refused us."""
+    try:
+        srcs = [detect_source(u) for u in company_urls(company)]
+    except ValueError:
+        return False
+    return bool(srcs) and all(s.get("group") in _state["workday_blocked"] for s in srcs)
+
+
+def workday_boards(company, state):
+    """Our notes on each of a company's Workday sites: when we last tried it and last read it."""
+    boards = state["workday"]["boards"]
+    out = []
+    for url in company_urls(company):
+        try:
+            src = detect_source(url)
+        except ValueError:
+            continue
+        if src["ats"] == "workday":
+            out.append(boards.setdefault(src["key"], {"since": int(time.time())}))
+    return out
+
+
+def check_order(companies, state):
+    """Workday last, starting with the companies we tried longest ago. One refusal skips
+    the rest of that server group, so a fixed order might never reach the companies at the end."""
+    workday = [c for c in companies if is_workday(c)]
+    others = [c for c in companies if not is_workday(c)]
+    return others + sorted(workday, key=lambda c: min(b.get("try", 0) for b in workday_boards(c, state)))
+
+
+def pause_workday(state, group):
+    w, now = state["workday"]["pauses"].setdefault(group, {}), time.time()
+    if now >= w.get("paused_until", 0):   # don't count several refusals in one pause twice
+        w["refusals"] = w.get("refusals", 0) + 1
+    mins = min(WORKDAY_PAUSE_MAX_MINS, WORKDAY_PAUSE_MINS * 2 ** (min(w.get("refusals", 1), 10) - 1))
+    w["paused_until"] = int(max(w.get("paused_until", 0), now + mins * 60))
+    w["why"] = _state["workday_blocked"][group]
+
+
+def check_source(src, profile, days, state, only_new, collect=None):
+    if src["ats"] != "workday":
+        return _check_source(src, profile, days, state, only_new, collect)
+    group = src["group"]
+    if group in _state["workday_blocked"]:
+        raise FetchError(_state["workday_blocked"][group])
+    pauses = state["workday"]["pauses"]
+    now = int(time.time())
+    board = state["workday"]["boards"].setdefault(src["key"], {"since": now})
+    last_try, board["try"] = board.get("try", 0), now
+    if only_new and board.get("ok"):
+        # It may be days since this company's last turn: look back that far, or we'd miss jobs.
+        gap = -(-(now - board["ok"]) // 86400)
+        days = max(days, min(WORKDAY_CATCH_UP_DAYS, gap))
+    try:
+        result = _check_source(src, profile, days, state, only_new, collect)
+        if only_new:
+            board["ok"] = now
+        pauses[group] = {"refusals": 0}
+        return result
+    except FetchError:
+        # Refused right after others got through: not this company's fault, so it keeps its
+        # place in line. Refused first: it goes to the back, so another one gets a chance.
+        if group in _state["workday_blocked"] and pauses.get(group, {}).get("refusals") == 0:
+            board["try"] = last_try
+        raise
+    finally:
+        if group in _state["workday_blocked"]:   # refused just now, here or while reading descriptions
+            pause_workday(state, group)
+
+
+def _check_source(src, profile, days, state, only_new, collect=None):
+    """collect: {"known": job keys already in skills.db, "jobs": []}. Matching jobs that aren't
+    in there yet are added to its "jobs", even ones too old to alert about."""
     ctx = {"days": days, "country": country_hint(profile),
            "places": profile.get("locations") or [], "cache": state}
     raw = FETCHERS[src["ats"]](src, ctx)
@@ -841,25 +984,39 @@ def check_source(src, profile, days, state, only_new):
     if only_new:
         pool = [] if first else [j for j in raw if j["id"] not in seen]
         if src["ats"] not in FULL_BOARD:
-            pool = [j for j in pool if recent(j, ALERT_MAX_AGE_DAYS)]
+            pool = [j for j in pool if recent(j, days)]
     else:
         pool = [j for j in raw if recent(j, days)]
     locs = profile.get("locations") or []
     cand = [j for j in pool if title_ok(j["title"], profile) and loc_ok(j["location"], locs)]
-    enrich(src, cand, profile, state)
+    fresh = []
+    if collect is not None:
+        fits = {j["id"] for j in cand}
+        fresh = [j for j in raw if f"{src['key']}|{j['id']}" not in collect["known"]
+                 and j["age_h"] is not None and j["age_h"] <= SKILL_DAYS * 24
+                 and (j["id"] in fits or (title_ok(j["title"], profile) and loc_ok(j["location"], locs)))]
+    # Jobs to show or alert about come first: descriptions are limited per check.
+    enrich(src, cand + [j for j in fresh if j["id"] not in fits] if fresh else cand, profile, state)
+    if fresh:
+        collect["jobs"] += [dict(j, key=f"{src['key']}|{j['id']}") for j in fresh
+                            if j["desc"] and years_ok(j, profile) and loc_ok(j["location"], locs)]
     final = [j for j in cand if years_ok(j, profile) and loc_ok(j["location"], locs)]
-    mark_seen(state, src["key"], raw)
+    # Only a background check has considered every job for an alert. "today" and "search" may
+    # use another role or period, so they mark just the jobs they showed; otherwise the
+    # student would never be alerted about the rest. (A first look marks all, as a start point.)
+    mark_seen(state, src["key"], raw if only_new or first else final)
+    prune_seen(state, src["key"], raw)
     return final, first
 
 
-def check_company(company, profile, days, state, only_new=False):
+def check_company(company, profile, days, state, only_new=False, collect=None):
     """Checks every job site of a company. Returns (site names, matching jobs,
     whether this was the first look at all of them)."""
     labels, jobs, firsts, errors = [], {}, [], []
     for url in company_urls(company):
         try:
             src = detect_source(url)
-            found, first = check_source(src, profile, days, state, only_new)
+            found, first = check_source(src, profile, days, state, only_new, collect)
         except (FetchError, ValueError) as e:
             errors.append(e)
             continue
@@ -1043,6 +1200,8 @@ def load_state():
     st.setdefault("seen", {})
     st.setdefault("details", {})
     st.setdefault("alerts", [])
+    st.setdefault("workday", {}).setdefault("boards", {})
+    st["workday"].setdefault("pauses", {})
     return st
 
 
@@ -1053,12 +1212,19 @@ def mark_seen(state, key, jobs):
         seen.setdefault(j["id"], now)
 
 
+def prune_seen(state, key, jobs):
+    """Forget old jobs, but never ones still on the site: we'd alert about them again."""
+    if not jobs:
+        return
+    listed = {j["id"] for j in jobs}
+    cutoff = time.time() - SEEN_KEEP_DAYS * 86400
+    ids = state["seen"].get(key) or {}
+    if len(ids) > SEEN_MAX or any(t < cutoff and i not in listed for i, t in ids.items()):
+        keep = sorted(((i in listed, t, i) for i, t in ids.items() if i in listed or t >= cutoff), reverse=True)
+        state["seen"][key] = {i: t for _, t, i in keep[:max(SEEN_MAX, len(listed))]}
+
+
 def save_state(state):
-    cutoff = time.time() - 120 * 86400
-    for key, ids in state["seen"].items():
-        if len(ids) > 6000 or any(t < cutoff for t in ids.values()):
-            keep = sorted(((t, i) for i, t in ids.items() if t >= cutoff), reverse=True)[:6000]
-            state["seen"][key] = {i: t for t, i in keep}
     det_cut = time.time() - 60 * 86400
     state["details"] = {k: v for k, v in state["details"].items() if v.get("t", 0) >= det_cut}
     state["alerts"] = state["alerts"][-300:]
@@ -1102,7 +1268,9 @@ def _ascii(s):
 
 
 def notify_ntfy(topic, title, msg, url, actions=()):
-    headers = {"Title": _ascii(title), "Click": url, "Tags": "briefcase", "User-Agent": UA}
+    headers = {"Title": _ascii(title), "Tags": "briefcase", "User-Agent": UA}
+    if url:
+        headers["Click"] = url
     if actions:
         headers["Actions"] = "; ".join(f"view, {_ascii(label)[:40]}, {link}" for label, link in actions[:2])
     req = urllib.request.Request(f"https://ntfy.sh/{urllib.parse.quote(topic)}",
@@ -1115,6 +1283,20 @@ def notify_telegram(token, chat_id, text):
                                    "disable_web_page_preview": "true"}).encode()
     urllib.request.urlopen(f"https://api.telegram.org/bot{token}/sendMessage",
                            data=body, timeout=TIMEOUT).read()
+
+
+def send_notice(cfg, title, msg, desktop_hint, url=None):
+    """One alert that isn't about a particular job, on every channel the student uses."""
+    n = cfg.get("notify") or {}
+    if n.get("desktop", True):
+        notify_desktop(title, f"{msg} {desktop_hint}")
+    try:
+        if n.get("ntfy_topic"):
+            notify_ntfy(n["ntfy_topic"], title, msg, url)
+        if n.get("telegram_bot_token") and n.get("telegram_chat_id"):
+            notify_telegram(n["telegram_bot_token"], n["telegram_chat_id"], f"{title}\n{msg}")
+    except Exception as e:
+        log(f"(phone alert failed: {e})")
 
 
 def send_alerts(cfg, company, jobs, people):
@@ -1158,6 +1340,8 @@ a.b{display:inline-block;margin:6px 8px 0 0;padding:4px 11px;border-radius:6px;b
 a.b.apply{background:#1d5dbd;border-color:#1d5dbd;color:#fff}
 .people{margin-top:10px;padding-top:8px;border-top:1px dashed #e1e5ea;font-size:13px;color:#5a6374}
 .none{color:#5a6374;font-size:14px}.err{color:#a3332b;font-size:14px}
+.desc{white-space:pre-wrap;overflow-wrap:anywhere;font-size:14px;margin:8px 0 4px;padding:10px 12px;
+      background:#f5f6f8;border-radius:6px;max-height:420px;overflow:auto}
 details{margin-top:8px}summary{cursor:pointer;color:#5a6374}
 """
 
@@ -1168,9 +1352,11 @@ def _job_html(j, profile):
     if j.get("min_years") is not None:
         cls = "tag" if years_ok(j, profile) else "tag y"
         tags += f'<span class="{cls}">asks for {j["min_years"]}+ yrs</span>'
+    desc = (f'<details><summary>Job description</summary><div class="desc">{e(j["desc"])}</div></details>'
+            if j.get("desc") else "")
     return (f'<div class="job"><div class="t">{e(j["title"])}{tags}</div>'
             f'<div class="meta">{e(j["location"] or "Location not shown")}</div>'
-            f'<a class="b apply" href="{e(j["url"])}" target="_blank" rel="noopener">Apply</a></div>')
+            f'<a class="b apply" href="{e(j["url"])}" target="_blank" rel="noopener">Apply</a>{desc}</div>')
 
 
 def _people_html(people):
@@ -1179,14 +1365,16 @@ def _people_html(people):
     return f'<div class="people">Ask for a referral (opens LinkedIn):<br>{links}</div>'
 
 
-def write_results_html(path, heading, subtitle, blocks, profile):
+def write_results_html(path, heading, subtitle, blocks, profile, notice=""):
     e = html.escape
     with_jobs = [b for b in blocks if b["jobs"]]
     without = [b for b in blocks if not b["jobs"]]
     parts = [f"<!DOCTYPE html><html lang='en'><head><meta charset='utf-8'>"
              f"<meta name='viewport' content='width=device-width,initial-scale=1'>"
              f"<title>{e(heading)}</title><style>{CSS}</style></head><body><main>"
-             f"<h1>{e(heading)}</h1><p class='sub'>{e(subtitle)}</p>"]
+             f"<h1>{e(heading)}</h1><p class='sub'>{e(subtitle)}"
+             + (" <a href='skills.html'>See the skills these jobs ask for</a>" if os.path.exists(SKILLS_HTML) else "")
+             + f"</p>{notice}"]
     for b in with_jobs:
         parts.append(f"<section><h2>{e(b['name'])} <small>{len(b['jobs'])} job(s) &middot; "
                      f"{e(b.get('label', ''))}</small></h2>")
@@ -1209,13 +1397,429 @@ def write_results_html(path, heading, subtitle, blocks, profile):
         f.write("".join(parts))
 
 
-def write_alerts_html(state, profile):
+def stale_companies(companies, state):
+    """Workday companies the background checks haven't managed to read for a day or more."""
+    cutoff = time.time() - STALE_HOURS * 3600
+    return [c for c in companies
+            if any(max(b.get("ok", 0), b["since"]) < cutoff for b in workday_boards(c, state))]
+
+
+def _stale_html(stale):
+    if not stale:
+        return ""
+    e = html.escape
+    links = "".join(f'<a class="b" href="{e(company_urls(c)[0])}" target="_blank" rel="noopener">{e(c["name"])}</a>'
+                    for c in stale)
+    return (f"<section><div class='err'>{len(stale)} companies couldn't be checked in the last day, because "
+            f"Workday's security check is refusing this script. New jobs there won't show up here.</div>"
+            f"<details><summary>Open their careers pages yourself</summary>{links}</details></section>")
+
+
+def warn_stale(cfg, stale, state):
+    w = state["workday"]
+    if not stale:
+        return
+    if time.time() - w.get("warned", 0) < STALE_REMIND_DAYS * 86400:
+        return
+    w["warned"] = int(time.time())
+    names = ", ".join(c["name"] for c in stale[:3]) + (f" and {len(stale) - 3} more" if len(stale) > 3 else "")
+    title, msg = "Some companies aren't being checked", f"Workday's security check is refusing this script for {names}."
+    log(f"{title}: {msg}")
+    send_notice(cfg, title, msg, "Open alerts.html for links.", company_urls(stale[0])[0])
+
+
+def write_alerts_html(state, profile, stale=()):
     by_company = []
     for a in reversed(state["alerts"]):
         by_company.append({"name": f"{a['company']} - {a['when']}", "label": "",
                            "jobs": [a["job"]], "people": [tuple(p) for p in a["people"]]})
     write_results_html(ALERTS_HTML, "New job alerts", "Newest first. Click Apply as early as you can.",
-                       by_company or [{"name": "No alerts yet", "jobs": [], "people": []}], profile)
+                       by_company or [{"name": "No alerts yet", "jobs": [], "people": []}], profile,
+                       notice=_stale_html(stale))
+
+
+# --------------------------------------------------------------------------- #
+# Skills: which ones the matching jobs ask for. Jobs and skills are saved in
+# skills.db (SQLite); the ranking is redone on the first check of each day.
+# --------------------------------------------------------------------------- #
+# category -> {skill: pattern}. Patterns ignore case unless they start with "=",
+# which is for names that are also ordinary words (Go, React, Spring).
+SKILLS = {
+    "Languages": {
+        "Java": r"\bjava\b(?!\s?script)", "Python": r"\bpython\b", "C++": r"\bc\+\+",
+        "C": r"=\bC\b(?=\s*(?:,|/|or|and)\s*(?:C\+\+|C#|Java\b|Python))", "C# / .NET": r"\bc#|\.net\b",
+        "Go": r"=\bGolang\b|(?:[,/(]\s*|\bor |\band |\bin )Go\b(?=\s*(?:[,/).;]|or\b|and\b))",
+        "JavaScript": r"\bjavascript\b", "TypeScript": r"\btypescript\b", "Kotlin": r"\bkotlin\b",
+        "Swift": r"=\bSwift\b", "Objective-C": r"\bobjective-c\b", "Scala": r"\bscala\b", "Rust": r"=\bRust\b",
+        "Ruby": r"\bruby\b", "PHP": r"\bphp\b", "SQL": r"\bsql\b", "Shell / Bash": r"\bbash\b|\bshell script",
+        "R": r"=\bR\b(?=\s*(?:,|/|or|and)\s*(?:Python|SQL|SAS))|Python(?:,|/| or| and)\s*R\b",
+        "MATLAB": r"\bmatlab\b", "Verilog / VHDL": r"\b(?:system)?verilog\b|\bvhdl\b",
+    },
+    "Frameworks and web": {
+        "React": r"=\bReact(?:\.?js| Native)?\b(?! (?:quickly|fast|to)\b)", "Angular": r"=\bAngular(?:JS)?\b", "Vue": r"\bvue(?:\.?js)?\b",
+        "Node.js": r"\bnode\.?js\b", "Spring / Spring Boot": r"=\bSpring ?(?:Boot|MVC|Cloud|Framework)\b|\bJava[ ,/]+(?:and )?Spring\b",
+        "Django / Flask": r"=(?i:\bdjango\b|\bfastapi\b)|\bFlask\b", "HTML / CSS": r"\bhtml5?\b|\bcss3?\b",
+        "REST APIs": r"=\bREST(?:ful)?\b", "GraphQL": r"\bgraphql\b", "gRPC": r"\bgrpc\b",
+        "API development": r"\bapis?\b", "Android": r"=\bAndroid\b", "iOS": r"=\biOS\b",
+    },
+    "Cloud and DevOps": {
+        "AWS": r"\baws\b|amazon web services", "Google Cloud": r"\bgcp\b|google cloud", "Azure": r"\bazure\b",
+        "Oracle Cloud": r"=\bOCI\b|Oracle Cloud", "Docker / containers": r"\bdocker\b|\bcontaineri[sz]|\bcontainers\b",
+        "Kubernetes": r"\bkubernetes\b|\bk8s\b", "Terraform / IaC": r"\bterraform\b|infrastructure[- ]as[- ]code",
+        "Ansible": r"\bansible\b", "CI/CD": r"\bci ?/ ?cd\b|continuous (?:integration|delivery|deployment)",
+        "Jenkins": r"\bjenkins\b", "Git": r"=\bGit\b|\bGitHub\b|\bGitLab\b", "Linux / Unix": r"\blinux\b|\bunix\b",
+        "DevOps": r"\bdevops\b", "Networking": r"\btcp ?/ ?ip\b|\bnetworking (?:protocols|concepts|fundamentals)|computer network",
+        "Monitoring / observability": r"\bobservability\b|\bmonitoring\b|\bgrafana\b|\bprometheus\b|\bdatadog\b|\bsplunk\b",
+    },
+    "Data": {
+        "Relational databases": r"\brelational\b|\bpostgres(?:ql)?\b|\bmysql\b|\brdbms\b|\boracle database\b",
+        "NoSQL": r"\bnosql\b|\bmongodb\b|\bdynamodb\b|\bcassandra\b", "Redis / caching": r"\bredis\b|\bcaching\b",
+        "Kafka / event streaming": r"\bkafka\b|event[- ]driven|event streaming|stream processing",
+        "Spark": r"=\bSpark\b", "Hadoop / Hive": r"=(?i:\bhadoop\b)|\bHive\b", "Airflow": r"\bairflow\b",
+        "Data pipelines / ETL": r"\betl\b|\belt\b|data pipelines?", "Data warehousing": r"data warehous|\bsnowflake\b|\bbigquery\b|\bredshift\b",
+        "Data modeling": r"data model", "Tableau / Power BI": r"\btableau\b|\bpower ?bi\b", "Excel": r"=(?:Microsoft|MS) Excel\b|\bExcel(?=[,/)])",
+        "Statistics / A/B testing": r"\bstatistic(?:s|al)\b|\ba/b test", "Elasticsearch": r"\belastic ?search\b|\bopensearch\b",
+    },
+    "AI": {
+        "Machine learning": r"=(?i:\bmachine learning\b)|\bML\b", "Deep learning": r"\bdeep learning\b",
+        "Generative AI / LLMs": r"\bgenerative ai\b|\bgen ?ai\b|\bllms?\b|large language model",
+        "AI agents": r"\bagentic\b|\bai agents?\b", "PyTorch / TensorFlow": r"\bpytorch\b|\btensorflow\b",
+        "NLP": r"\bnlp\b|natural language processing", "Computer vision": r"\bcomputer vision\b",
+        "AI coding tools": r"=\bCursor\b|\bClaude Code\b|(?i:\bcopilot\b|\bai[- ](?:assisted|powered) (?:coding|development|engineering|software)|\bcoding (?:assistants?|agents?)\b)",
+    },
+    "Engineering": {
+        "System design / architecture": r"\bsystems? design\b|\barchitect(?:ure|ures|ural|ing)\b",
+        "Distributed systems": r"\bdistributed (?:systems?|computing|services|applications)\b",
+        "Scalable systems": r"\bscalab(?:le|ility)\b|\blarge[- ]scale\b|\bat scale\b",
+        "Reliability / high availability": r"\breliab(?:le|ility)\b|\bhigh(?:ly)?[- ]availab",
+        "Performance optimization": r"\bperformance (?:optimi[sz]|tuning|engineering)|\blow[- ]latency\b|optimi[sz](?:e|ing) (?:\w+ )?performance",
+        "Microservices": r"\bmicro[- ]?services?\b", "Object-oriented design": r"\bobject[- ]oriented\b|\boop\b",
+        "Design patterns": r"\bdesign patterns?\b", "Data structures and algorithms": r"\bdata structures?\b|\balgorithms?\b",
+        "Multithreading": r"\bmulti-?thread|\bconcurren(?:t|cy)\b", "Operating systems": r"\boperating systems?\b",
+        "Security": r"\b(?:application|cloud|information|data|network|software|cyber) ?security\b|\bsecure (?:coding|software|code|design)|\bsecurity (?:best practices|principles|standards)",
+        "Embedded / firmware": r"\bembedded (?:systems?|software|c\b|linux)|\bfirmware\b", "FPGA / ASIC": r"\bfpga\b|\basic\b(?=[ ,/]*(?:design|verif|fpga|soc))|\brtl\b",
+    },
+    "Testing": {
+        "Testing": r"\btest(?:ing|s|able)?\b", "Unit testing": r"\bunit[- ]test", "Integration testing": r"\bintegration[- ]test",
+        "Test automation": r"\btest automation\b|\bautomated test|\bautomation framework", "Selenium": r"\bselenium\b",
+        "Debugging / troubleshooting": r"\bdebug|\btroubleshoot", "Code reviews": r"\bcode reviews?\b|\breview(?:ing)? code\b",
+    },
+    "Ways of working": {
+        "Agile / Scrum": r"\bagile\b|\bscrum\b", "Software development lifecycle": r"\bsdlc\b|development life ?-?cycle",
+        "On-call / operational excellence": r"\bon-?call\b|\boperational excellence\b", "Technical documentation": r"\bdesign docs?\b|\btechnical (?:documentation|writing)\b|\bdocumentation\b",
+        "Mentoring": r"\bmentor", "Cross-functional work": r"\bcross[- ]functional", "Stakeholder management": r"\bstakeholders?\b",
+        "Product roadmap": r"\broadmaps?\b", "Project management": r"\b(?:project|program) management\b", "Jira": r"\bjira\b",
+    },
+}
+
+
+SKILL_RES = [(name, category, re.compile(p[1:]) if p.startswith("=") else re.compile(p, re.I))
+             for category, skills in SKILLS.items() for name, p in skills.items()]
+SKILLS_VERSION = hashlib.sha1(json.dumps(SKILLS).encode()).hexdigest()[:12]
+
+
+def find_skills(text):
+    return [name for name, _, pattern in SKILL_RES if pattern.search(text)]
+
+
+def _today():
+    return f"{datetime.now():%Y-%m-%d}"
+
+
+def profile_key(profile):
+    """Rankings are per role, experience and place, so changing those starts a new one."""
+    what = [sorted(profile.get("roles") or []), profile.get("level"), sorted(profile.get("locations") or [])]
+    return hashlib.sha1(json.dumps(what).encode()).hexdigest()[:12]
+
+
+def skills_db():
+    os.makedirs(DATA_DIR, exist_ok=True)
+    con = sqlite3.connect(SKILLS_DB, timeout=15)
+    con.executescript("""
+        CREATE TABLE IF NOT EXISTS jobs (
+            id TEXT, profile TEXT, company TEXT, title TEXT, location TEXT, url TEXT,
+            posted INTEGER, saved INTEGER, description TEXT, skills_version TEXT, PRIMARY KEY (id, profile));
+        CREATE TABLE IF NOT EXISTS skills (skill TEXT PRIMARY KEY, category TEXT);
+        CREATE TABLE IF NOT EXISTS job_skills (
+            job_id TEXT, profile TEXT, skill TEXT, PRIMARY KEY (job_id, profile, skill));
+        CREATE TABLE IF NOT EXISTS rankings (
+            day TEXT, profile TEXT, rank INTEGER, skill TEXT, jobs INTEGER, companies INTEGER, score REAL,
+            PRIMARY KEY (day, profile, skill));
+        CREATE TABLE IF NOT EXISTS ranking_runs (
+            day TEXT, profile TEXT, skills_version TEXT, PRIMARY KEY (day, profile));
+        CREATE TABLE IF NOT EXISTS skill_news (
+            day TEXT, profile TEXT, skill TEXT, kind TEXT, rank INTEGER, was INTEGER, jobs INTEGER,
+            sent INTEGER DEFAULT 0, PRIMARY KEY (day, profile, skill));
+    """)
+    return con
+
+
+def _save_job_skills(con, job_id, profile, text):
+    con.execute("DELETE FROM job_skills WHERE job_id=? AND profile=?", (job_id, profile))
+    con.executemany("INSERT INTO job_skills VALUES (?,?,?)", [(job_id, profile, s) for s in find_skills(text)])
+    con.execute("UPDATE jobs SET skills_version=? WHERE id=? AND profile=?", (SKILLS_VERSION, job_id, profile))
+
+
+def skill_collector(profile):
+    """See _check_source. None (collect nothing) if the database can't be used: skills are an
+    extra, so a problem here must never stop the job alerts."""
+    try:
+        con = skills_db()
+        known = {i for (i,) in con.execute("SELECT id FROM jobs WHERE profile=?", (profile_key(profile),))}
+        con.close()
+        return {"known": known, "jobs": []}
+    except sqlite3.Error as e:
+        log(f"(skills database: {e})")
+        return None
+
+
+def save_skill_jobs(company, collect, profile):
+    if not collect or not collect["jobs"]:
+        return
+    jobs, collect["jobs"] = collect["jobs"], []
+    key, now = profile_key(profile), int(time.time())
+    try:
+        con = skills_db()
+        with con:
+            for j in jobs:
+                con.execute("INSERT OR REPLACE INTO jobs VALUES (?,?,?,?,?,?,?,?,?,NULL)",
+                            (j["key"], key, company, j["title"], j["location"], j["url"],
+                             int(now - j["age_h"] * 3600), now, j["desc"]))
+                _save_job_skills(con, j["key"], key, j["desc"])
+        con.close()
+        collect["known"].update(j["key"] for j in jobs)
+    except sqlite3.Error as e:
+        log(f"(skills database: {e})")
+
+
+def rank_skills_daily(cfg):
+    """The first check of each day ranks the skills again, and alerts about what's new."""
+    profile = cfg["profile"]
+    key = profile_key(profile)
+    try:
+        con = skills_db()
+        done = con.execute("SELECT 1 FROM rankings WHERE day=? AND profile=? LIMIT 1", (_today(), key)).fetchone()
+        con.close()
+        if not done or not os.path.exists(SKILLS_HTML):
+            rank_skills(profile)
+        # Separate from ranking: running "skills" by hand ranks too, and mustn't swallow the alert.
+        con = skills_db()
+        with con:
+            news = con.execute("SELECT skill, kind, rank, was, jobs FROM skill_news WHERE day=? AND profile=? "
+                               "AND sent=0 ORDER BY rank", (_today(), key)).fetchall()
+            con.execute("UPDATE skill_news SET sent=1 WHERE day=? AND profile=?", (_today(), key))
+        con.close()
+    except (sqlite3.Error, OSError) as e:
+        log(f"(skills ranking: {e})")
+        return
+    if news:
+        msg = skill_news_text(news)
+        log(f"Skills: {msg}")
+        send_notice(cfg, "Skills in demand changed", msg, "Open skills.html for the jobs.")
+
+
+def find_skill_news(con, key, today):
+    """Compare today's ranking with earlier ones and save what's worth telling the student:
+    a skill never ranked before, one that climbed into the top SKILL_TOP, or a new number 1."""
+    last = con.execute("SELECT MAX(day) FROM rankings WHERE profile=? AND day<?", (key, today)).fetchone()[0]
+    if not last:
+        return   # the first ranking: everything would be new
+    version = con.execute("SELECT skills_version FROM ranking_runs WHERE profile=? AND day=?", (key, last)).fetchone()
+    if version and version[0] != SKILLS_VERSION:
+        return   # the script's own skill list changed, so differences aren't about the jobs
+    week = min(last, f"{datetime.now() - timedelta(days=SKILL_NEWS_DAYS):%Y-%m-%d}")
+    ranked = {x for (x,) in con.execute("SELECT DISTINCT skill FROM rankings WHERE profile=? AND day<?", (key, today))}
+    best = dict(con.execute("SELECT skill, MIN(rank) FROM rankings WHERE profile=? AND day>=? AND day<? "
+                            "GROUP BY skill", (key, week, today)))
+    was = dict(con.execute("SELECT skill, rank FROM rankings WHERE profile=? AND day=?", (key, last)))
+    for skill, rank, jobs in con.execute("SELECT skill, rank, jobs FROM rankings WHERE profile=? AND day=?",
+                                         (key, today)).fetchall():
+        if rank == 1 and best.get(skill) != 1:
+            kind = "first"
+        elif skill not in ranked:
+            kind = "new"
+        elif rank <= SKILL_TOP < best.get(skill, SKILL_TOP + 1):
+            kind = "top"
+        else:
+            continue
+        con.execute("INSERT OR IGNORE INTO skill_news VALUES (?,?,?,?,?,?,?,0)",
+                    (today, key, skill, kind, rank, was.get(skill), jobs))
+
+
+def skill_news_text(news, limit=3):
+    parts = []
+    for kind, label in (("first", "Now number 1"), ("top", f"Into the top {SKILL_TOP}"), ("new", "New")):
+        names = []
+        for skill, k, rank, was, _ in news:
+            if k == kind:
+                notes = ([] if kind == "first" else [f"#{rank}"]) + ([f"was #{was}"] if was else [])
+                names.append(f"{skill} ({', '.join(notes)})" if notes else skill)
+        if names:
+            more = f" and {len(names) - limit} more" if len(names) > limit else ""
+            parts.append(f"{label}: {', '.join(names[:limit])}{more}.")
+    return " ".join(parts)
+
+
+def rank_skills(profile):
+    """Ranks skills over the matching jobs of the last SKILL_DAYS days and writes the page.
+    Half the score is the share of jobs asking for a skill, half the share of companies, so
+    one company with many openings doesn't decide the order. False if there are no jobs yet."""
+    key, today, now = profile_key(profile), _today(), int(time.time())
+    con = skills_db()
+    with con:
+        con.execute("DELETE FROM jobs WHERE posted < ?", (now - SKILL_KEEP_DAYS * 86400,))
+        con.execute("DELETE FROM job_skills WHERE NOT EXISTS (SELECT 1 FROM jobs WHERE id=job_id "
+                    "AND jobs.profile=job_skills.profile)")
+        for table in ("rankings", "ranking_runs", "skill_news"):
+            con.execute(f"DELETE FROM {table} WHERE day < ?",
+                        (f"{datetime.now() - timedelta(days=SKILL_KEEP_DAYS):%Y-%m-%d}",))
+        # The skill list changed since these were read: look through the saved descriptions again.
+        for job_id, text in con.execute("SELECT id, description FROM jobs WHERE profile=? AND skills_version "
+                                        "IS NOT ?", (key, SKILLS_VERSION)).fetchall():
+            _save_job_skills(con, job_id, key, text)
+        con.execute("DELETE FROM skills")
+        con.executemany("INSERT INTO skills VALUES (?,?)", [(name, cat) for name, cat, _ in SKILL_RES])
+
+        jobs = con.execute("SELECT id, company, title, location, url, posted FROM jobs WHERE profile=? "
+                           "AND posted >= ? ORDER BY posted DESC", (key, now - SKILL_DAYS * 86400)).fetchall()
+        con.execute("DELETE FROM rankings WHERE day=? AND profile=?", (today, key))
+        number = {j[0]: i for i, j in enumerate(jobs)}
+        wanted = {}
+        for job_id, skill in con.execute("SELECT job_id, skill FROM job_skills WHERE profile=?", (key,)):
+            if job_id in number:
+                wanted.setdefault(skill, []).append(number[job_id])
+        companies = len({j[1] for j in jobs})
+        rows = []
+        for skill, idx in wanted.items():
+            n = len({jobs[i][1] for i in idx})
+            rows.append((skill, len(idx), n, (len(idx) / len(jobs) + n / companies) / 2, sorted(idx)))
+        rows.sort(key=lambda x: (-x[3], -x[1], x[0]))
+        con.executemany("INSERT INTO rankings VALUES (?,?,?,?,?,?,?)",
+                        [(today, key, i, x[0], x[1], x[2], round(x[3], 4)) for i, x in enumerate(rows, 1)])
+        con.execute("INSERT OR REPLACE INTO ranking_runs VALUES (?,?,?)", (today, key, SKILLS_VERSION))
+        find_skill_news(con, key, today)
+        news = con.execute("SELECT day, skill, kind, rank, was, jobs FROM skill_news WHERE profile=? AND day>? "
+                           "ORDER BY day DESC, rank", (key, f"{datetime.now() - timedelta(days=SKILL_NEWS_DAYS):%Y-%m-%d}")
+                           ).fetchall()
+        # Compare with a week ago, or the oldest ranking if there isn't one from then.
+        week = f"{datetime.now() - timedelta(days=7):%Y-%m-%d}"
+        days = [d for (d,) in con.execute("SELECT DISTINCT day FROM rankings WHERE profile=? AND day < ? "
+                                          "ORDER BY day", (key, today))]
+        before = max([d for d in days if d <= week], default=days[0] if days else None)
+        old = dict(con.execute("SELECT skill, rank FROM rankings WHERE profile=? AND day=?", (key, before)))
+    con.close()
+    if not jobs:
+        return False
+    category = {name: cat for name, cat, _ in SKILL_RES}
+    write_skills_html({
+        "jobs": [{"t": j[2], "c": j[1], "l": j[3], "u": j[4], "p": j[5]} for j in jobs],
+        "skills": [{"n": x[0], "g": category.get(x[0], ""), "j": x[4], "r": i, "o": old.get(x[0])}
+                   for i, x in enumerate(rows, 1)],
+        "before": f"{datetime.strptime(before, '%Y-%m-%d'):%d %b}" if before else None}, profile, news)
+    return True
+
+
+SKILLS_CSS = """
+.bar{display:flex;flex-wrap:wrap;gap:10px;margin:0 0 14px}
+.bar label{font-size:13px;color:#5a6374}.bar .grow{flex:1 1 180px}
+.bar select,.bar input{display:block;width:100%;box-sizing:border-box;margin-top:3px;padding:7px 9px;font:inherit;
+     font-size:14px;color:#1c2330;background:#fff;border:1px solid #c8d0db;border-radius:6px}
+table{width:100%;border-collapse:collapse;font-size:14px}
+th{text-align:left;font-weight:400;font-size:13px;color:#5a6374;padding:0 8px 8px}
+td{border-top:1px solid #edf0f3;padding:8px;vertical-align:middle}
+.n{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+tr.s{cursor:pointer}tr.s:hover td{background:#f5f6f8}
+.s button{all:unset;cursor:pointer;font-weight:600}.s button:focus-visible{outline:2px solid #1d5dbd;outline-offset:3px;border-radius:2px}
+.g{color:#5a6374;font-size:13px}.m{width:30%}.m div{height:10px;background:#1d5dbd;border-radius:0 4px 4px 0;min-width:2px}
+.open ul{margin:0;padding:0 0 4px;list-style:none}.open li{padding:5px 0}.open td{border-top:0;padding-top:0}
+.news ul{margin:0;padding:0;list-style:none;font-size:14px}.news li{padding:3px 0}.news b{font-weight:600}
+.open a{color:#1d5dbd}.note{font-size:13px;color:#5a6374;margin:0 0 12px}
+@media(max-width:640px){.hide{display:none}.m{width:24%}td,th{padding-left:4px;padding-right:4px}}
+"""
+SKILLS_JS = """
+const D=JSON.parse(document.getElementById('data').textContent),$=i=>document.getElementById(i);
+const el=(t,c,x)=>{const e=document.createElement(t);if(c)e.className=c;if(x!=null)e.textContent=x;return e};
+const uniq=a=>[...new Set(a)];let open=null;
+const plural=(n,one,many)=>n+' '+(n===1?one:many);
+for(const c of uniq(D.jobs.map(j=>j.c)).sort()){const n=D.jobs.filter(j=>j.c===c).length;$('co').add(new Option(c+' ('+n+')',c))}
+for(const g of uniq(D.skills.map(s=>s.g)))$('cat').add(new Option(g,g));
+function draw(){
+  const co=$('co').value,cat=$('cat').value,q=$('q').value.trim().toLowerCase();
+  const total=D.jobs.filter(j=>!co||j.c===co).length;
+  let rows=D.skills.map(s=>({...s,k:co?s.j.filter(i=>D.jobs[i].c===co):s.j})).filter(s=>s.k.length);
+  if(co){rows.sort((a,b)=>b.k.length-a.k.length||a.r-b.r);rows.forEach((s,i)=>{s.r=i+1})}
+  rows=rows.filter(s=>(!cat||s.g===cat)&&(!q||s.n.toLowerCase().includes(q)));
+  const trend=!co&&D.before;$('chh').hidden=!trend;
+  const b=$('rows');b.textContent='';
+  for(const s of rows){
+    const tr=el('tr','s'),pct=Math.round(100*s.k.length/total),isOpen=open===s.n;
+    tr.append(el('td','n g',s.r));
+    const name=el('td'),bt=el('button',null,s.n);bt.setAttribute('aria-expanded',isOpen);name.append(bt);tr.append(name);
+    tr.append(el('td','g hide',s.g));
+    const m=el('td','m'),f=el('div');f.style.width=pct+'%';m.append(f);tr.append(m);
+    tr.append(el('td','n',pct+'%'),el('td','n',s.k.length),el('td','n hide',uniq(s.k.map(i=>D.jobs[i].c)).length));
+    if(trend){const d=s.o==null?null:s.o-s.r;
+      tr.append(el('td','n g hide',d===null?'new':d>0?'\\u2191 '+d:d<0?'\\u2193 '+(-d):'same'))}
+    tr.onclick=()=>{open=isOpen?null:s.n;draw();
+      const again=[...document.querySelectorAll('.s button')].find(x=>x.textContent===s.n);if(again)again.focus({preventScroll:true})};
+    b.append(tr);
+    if(isOpen){const o=el('tr','open'),td=el('td');td.colSpan=8;const ul=el('ul');
+      for(const i of s.k){const j=D.jobs[i],li=el('li'),a=el('a',null,j.t);
+        if(/^https?:/i.test(j.u)){a.href=j.u;a.target='_blank';a.rel='noopener'}
+        li.append(a,el('div','g',[j.c,j.l,'posted '+new Date(j.p*1000).toLocaleDateString(undefined,{day:'numeric',month:'short'})].filter(Boolean).join(' \\u00b7 ')));ul.append(li)}
+      td.append(ul);o.append(td);b.append(o)}
+  }
+  $('none').hidden=rows.length>0;
+  const by={};D.jobs.forEach(j=>by[j.c]=(by[j.c]||0)+1);const top=Object.entries(by).sort((a,b)=>b[1]-a[1])[0];
+  $('note').textContent=co?'Ranked by the number of '+co+' jobs that mention each skill.':
+    'Ranked by how many jobs and how many companies mention each skill, counted equally.'+
+    (top[1]/D.jobs.length>.4?' '+top[0]+' posted '+top[1]+' of these '+D.jobs.length+' jobs, so it weighs heavily here.':'')+
+    (trend?' Change is since '+D.before+'.':'');
+}
+for(const i of ['co','cat'])$(i).onchange=draw;$('q').oninput=draw;draw();
+"""
+
+
+def _skill_news_html(news):
+    if not news:
+        return ""
+    e = html.escape
+    items = []
+    for day, skill, kind, rank, was, jobs in news:
+        what = {"first": "is now number 1", "top": f"moved into the top {SKILL_TOP}, at number {rank}",
+                "new": f"is new, at number {rank}"}[kind]
+        items.append(f"<li><b>{e(skill)}</b> {what}" + (f" (was {was})" if was else "") +
+                     f" <span class='g'>{jobs} job{'s' if jobs != 1 else ''} &middot; "
+                     f"{datetime.strptime(day, '%Y-%m-%d'):%d %b}</span></li>")
+    more = (f"<details><summary>{len(items) - 6} more</summary><ul>{''.join(items[6:])}</ul></details>"
+            if len(items) > 6 else "")
+    return f"<section class='news'><h2>New this week</h2><ul>{''.join(items[:6])}</ul>{more}</section>"
+
+
+def write_skills_html(data, profile, news=()):
+    e = html.escape
+    level = LEVELS.get(profile.get("level") or "any", LEVELS["any"])["label"].lower()
+    where = ", ".join(profile.get("locations") or []) or "anywhere"
+    n, companies = len(data["jobs"]), len({j["c"] for j in data["jobs"]})
+    sub = (f"{profile.get('role_label', 'Jobs').capitalize()} roles, {level}, in {where}. From {n} matching "
+           f"job{'s' if n != 1 else ''} at {companies} compan{'y' if companies == 1 else 'ies'}, posted in the last "
+           f"{SKILL_DAYS} days. Ranked {datetime.now():%d %b, %H:%M}; updates once a day.")
+    blob = json.dumps(data, ensure_ascii=False).replace("<", "\\u003c")   # "</script>" in a title can't end the block
+    page = f"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>Skills in demand</title>
+<style>{CSS}{SKILLS_CSS}</style></head><body><main>
+<h1>Skills in demand</h1><p class="sub">{e(sub)}</p>
+{_skill_news_html(news)}
+<div class="bar"><label class="grow">Find a skill<input id="q" type="search"></label>
+<label class="grow">Type<select id="cat"><option value="">All types</option></select></label>
+<label class="grow">Company<select id="co"><option value="">All companies</option></select></label></div>
+<p class="note"><span id="note"></span> Click a skill to see the jobs that ask for it.</p>
+<section><table><thead><tr><th class="n">#</th><th>Skill</th><th class="hide">Type</th><th colspan="2">Share of jobs</th>
+<th class="n">Jobs</th><th class="n hide">Companies</th><th class="n hide" id="chh">Change</th></tr></thead>
+<tbody id="rows"></tbody></table><p class="none" id="none" hidden>No skills match. Clear a filter to see more.</p></section>
+</main><script type="application/json" id="data">{blob}</script><script>{SKILLS_JS}</script></body></html>"""
+    with open(SKILLS_HTML, "w", encoding="utf-8") as f:
+        f.write(page)
 
 
 def print_block(b, show_empty):
@@ -1246,9 +1850,9 @@ def open_file(path):
         pass
 
 
-def run_checks(companies, profile, days, state, progress=True):
+def run_checks(companies, profile, days, state, progress=True, collect=None):
     blocks = []
-    for c in companies:
+    for c in check_order(companies, state):
         b = {"name": c["name"], "jobs": [], "people": people_links(c["name"], profile)}
         urls = company_urls(c)
         if not urls:
@@ -1258,7 +1862,8 @@ def run_checks(companies, profile, days, state, progress=True):
         if progress:
             print(f"Checking {c['name']}...", end="", flush=True)
         try:
-            label, jobs, _ = check_company(c, profile, days, state)
+            label, jobs, _ = check_company(c, profile, days, state, collect=collect)
+            save_skill_jobs(c["name"], collect, profile)
             b.update(jobs=jobs, label=label)
             if progress:
                 print(f" {len(jobs)} matching job(s)")
@@ -1267,7 +1872,8 @@ def run_checks(companies, profile, days, state, progress=True):
             if progress:
                 print(" couldn't check")
         blocks.append(b)
-    return blocks
+    position = {c["name"]: i for i, c in enumerate(companies)}
+    return sorted(blocks, key=lambda b: position[b["name"]])
 
 
 def describe_profile(profile, days):
@@ -1286,8 +1892,9 @@ def cmd_today(args, cfg):
         return
     state = load_state()
     days = max(1, args.days)
-    blocks = run_checks(cfg["companies"], cfg["profile"], days, state)
+    blocks = run_checks(cfg["companies"], cfg["profile"], days, state, collect=skill_collector(cfg["profile"]))
     save_state(state)
+    rank_skills_daily(cfg)
     total = sum(len(b["jobs"]) for b in blocks)
     for b in blocks:
         print_block(b, show_empty=False)
@@ -1352,12 +1959,21 @@ def cmd_run(args, cfg):
         return
     state = load_state()
     profile = cfg["profile"]
-    found = 0
-    for c in cfg["companies"]:
+    found, skipped = 0, {}
+    # Set on every check, not just at start: "watch" keeps running in the same process.
+    _state["workday_blocked"] = {g: p.get("why") or WORKDAY_BUSY for g, p in state["workday"]["pauses"].items()
+                                 if time.time() < p.get("paused_until", 0)}
+    collect = skill_collector(profile)
+    for c in check_order(cfg["companies"], state):
         if not company_urls(c):
             continue
+        if is_paused(c):
+            group = detect_source(company_urls(c)[0])["group"]
+            skipped[group] = skipped.get(group, 0) + 1
+            continue
         try:
-            _, new, first = check_company(c, profile, ALERT_MAX_AGE_DAYS, state, only_new=True)
+            _, new, first = check_company(c, profile, ALERT_MAX_AGE_DAYS, state, True, collect)
+            save_skill_jobs(c["name"], collect, profile)
         except (FetchError, ValueError) as e:
             log(f"{c['name']}: couldn't check ({e})")
             continue
@@ -1371,12 +1987,36 @@ def cmd_run(args, cfg):
             for j in new:
                 log(f"  NEW {j['title']} | {j['location']} | {j['url']}")
                 state["alerts"].append({"company": c["name"], "when": when, "job": j, "people": people})
-            write_alerts_html(state, profile)
+            write_alerts_html(state, profile, stale_companies(cfg["companies"], state))
             send_alerts(cfg, c["name"], new, people)
             found += len(new)
-        save_state(state)
+            save_state(state)   # so a check that gets cut off doesn't alert twice
+    for group, count in skipped.items():
+        until = datetime.fromtimestamp(state["workday"]["pauses"][group]["paused_until"])
+        log(f"Workday {group}: skipped {count} more companies until {until:%d %b, %H:%M} "
+            f"({_state['workday_blocked'][group]})")
+    stale = stale_companies(cfg["companies"], state)
+    warn_stale(cfg, stale, state)
+    rank_skills_daily(cfg)
+    write_alerts_html(state, profile, stale)
     save_state(state)
     return found
+
+
+def cmd_skills(args, cfg):
+    """Rank again now, and open the page."""
+    if not rank_skills(cfg["profile"]):
+        print("No matching jobs saved yet. Run  today  first; it saves the jobs it finds.")
+        return
+    with skills_db() as con:
+        top = con.execute("SELECT rank, skill, jobs, companies FROM rankings WHERE profile=? AND day=? "
+                          "ORDER BY rank LIMIT 15", (profile_key(cfg["profile"]), _today())).fetchall()
+    con.close()
+    for rank, skill, jobs, companies in top:
+        print(f"{rank:3}. {skill:32} {jobs} job(s), {companies} compan{'y' if companies == 1 else 'ies'}")
+    print(f"\nAll skills, and the jobs that ask for them: {SKILLS_HTML}")
+    if not args.no_open:
+        open_file(SKILLS_HTML)
 
 
 def cmd_watch(args, cfg):
@@ -1709,6 +2349,8 @@ def main():
     st.add_argument("--companies", help="comma separated, e.g. \"Google, Amazon, NVIDIA\"")
     st.add_argument("--background", choices=["yes", "no"], help="check every 30 min and pop up alerts")
     st.add_argument("--no-open", action="store_true", help="don't open the results in the browser")
+    sub.add_parser("skills", help="skills your matching jobs ask for, most wanted first").add_argument(
+        "--no-open", action="store_true", help="don't open the page in the browser")
     a = sub.add_parser("add", help="start watching companies")
     a.add_argument("company", nargs="+")
     a.add_argument("--url", help="a job link from the company's careers site (for one company)")
@@ -1723,14 +2365,14 @@ def main():
     if cmd is None:
         cmd = "today" if cfg.get("profile") and cfg.get("companies") else "setup"
         args.days, args.no_open = 1, False
-    if cmd in ("today", "run", "watch") and not cfg.get("profile"):
+    if cmd in ("today", "run", "watch", "skills") and not cfg.get("profile"):
         if not interactive():
             log("Not set up yet. Run the script in a terminal first.")
             return
         cmd = "setup"
         args.days, args.no_open = 1, False
     commands = {"search": cmd_search, "today": cmd_today, "add": cmd_add, "find": cmd_find, "remove": cmd_remove,
-                "companies": cmd_companies, "setup": cmd_setup, "install": cmd_install,
+                "companies": cmd_companies, "skills": cmd_skills, "setup": cmd_setup, "install": cmd_install,
                 "uninstall": cmd_uninstall, "run": cmd_run, "watch": cmd_watch,
                 "test-notify": cmd_test_notify}
     try:

@@ -44,16 +44,17 @@ First check the version with `python3 --version` (Windows: `py -3 --version`). I
 |---|---|
 | `python3 job_alert.py today --days 7 --no-open` | Jobs from the past week, printed only |
 | `python3 job_alert.py search "Company" --exp fresher --days 3` | One-off search, saves nothing |
+| `python3 job_alert.py skills` | Skills the matching jobs ask for, ranked; opens `skills.html` |
 | `python3 job_alert.py companies` | Companies being watched |
 | `python3 job_alert.py remove "Company"` | Stop watching a company |
 | `python3 job_alert.py test-notify` | Send a test desktop alert |
 | `python3 job_alert.py uninstall` | Turn off the background checks |
 
-Settings and history live in `~/.job-alert/` (`config.json`, `state.json`, `log.txt`).
+Settings and history live in `~/.job-alert/` (`config.json`, `state.json`, `log.txt`, and `skills.db`, a SQLite file with matching jobs, their skills and each day's ranking).
 
 ## Don'ts
 
 - Don't scrape LinkedIn or collect people's details. The script only builds LinkedIn search links that the student opens while signed in.
-- Don't lower `WORKDAY_GAP` or set checks more often than every 30 minutes. Workday (used by NVIDIA, Walmart, Adobe and others) blocks connections that send too many requests, for about 30-40 minutes.
+- Don't lower `WORKDAY_GAP` or set checks more often than every 30 minutes. Keep the load on careers sites low.
 - Don't edit `companies.json` unless the student asks. Use `add --url` for their own companies.
-- If a company says "Workday asked us to slow down", that's temporary. It retries at the next check.
+- If a company says "Workday's security check is refusing this script", nothing is wrong with the setup, and checking less often probably won't help. It depends on the Workday server group (`wd1`, `wd5`...). The background checks pause that group for 1 to 3 hours, then retry. Companies that couldn't be read for a day are listed at the top of `alerts.html`. Suggest job alerts on the company's own careers site.

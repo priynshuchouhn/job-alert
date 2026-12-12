@@ -49,6 +49,12 @@ Each company has buttons that open LinkedIn searches:
 
 Pick 2 or 3 people. Send a short connection note: who you are, the exact job link, and one line on why you fit. Do it the same day the job is posted.
 
+## Which skills should I put on my resume?
+
+Run `python3 job_alert.py skills` (Windows: `python job_alert.py skills`), or click **See the skills these jobs ask for** on the jobs page. It lists the skills mentioned in jobs that match your role, experience and cities, most wanted first. Click a skill to see the jobs that ask for it, or pick one company.
+
+It covers matching jobs from the last 30 days and is ranked again on the first check of each day. If a new skill shows up, climbs into the top 10 or becomes number 1, you get one alert for the day, and the page lists the changes under **New this week**. Only list skills you can talk about in an interview.
+
 ## Which companies work?
 
 About 95 companies are built in, including Google, Amazon, NVIDIA, Salesforce, Adobe, Intel, JPMorgan, Oracle, PayPal, Visa, Cisco, Mastercard, Target, Stripe, Databricks, Swiggy, PhonePe, Razorpay, Meesho, CRED and Paytm. The full list is in `companies.json`.
@@ -78,9 +84,9 @@ Use quotes or commas for names with spaces: `search "Goldman Sachs"`.
 
 ## Good to know
 
-- Your settings and alerts are saved in a folder called `.job-alert` in your home folder. Every alert you've received is listed, with links, in `.job-alert/alerts.html`.
+- Your settings and alerts are saved in a folder called `.job-alert` in your home folder. Every alert you've received is listed, with links, in `.job-alert/alerts.html`. Click **Job description** under a job to read it there. It's saved with the alert, so you can still read it if the company takes the job down.
 - "Posted today" means roughly the last 24 hours. Some sites only give the date, so you may also see jobs from yesterday.
-- **Workday** (used by NVIDIA, Walmart, Adobe and others) stops answering for a while if it gets too many requests from one internet connection. The script waits a few seconds between requests. If Workday still says "slow down", the script tries again at the next check, usually within the hour. The more Workday companies you watch, the more likely this is.
+- **Workday** (used by NVIDIA, Walmart, Adobe and others) runs on several server groups (the `wd5` in `nvidia.wd5.myworkdayjobs.com`). Some of them often show scripts a security check that only a real browser can pass, so the script can't read those companies. Others, such as Salesforce and Walmart, usually work. When a group refuses, the background checks leave that group alone for 1 to 3 hours and carry on with the rest. If a company couldn't be read for a day, you get an alert, and `alerts.html` links to its careers page. Job alerts on the company's own site are the best option for those.
 - The experience filter reads job titles and lines like "3+ years of experience". It isn't perfect, so if a job looks close, open it.
 - On a Mac, if alerts don't pop up, allow notifications for **Script Editor** in System Settings > Notifications.
 
