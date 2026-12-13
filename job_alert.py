@@ -1492,7 +1492,11 @@ def _write_alerts_html(state, profile, stale):
     for a in reversed(state["alerts"]):
         by_company.append({"name": f"{a['company']} - {a['when']}", "label": "",
                            "jobs": [a["job"]], "people": [tuple(p) for p in a["people"]]})
-    write_results_html(ALERTS_HTML, "New job alerts", "Newest first. Click Apply as early as you can.",
+    fetched = state.get("last_fetch")
+    last_fetch = (datetime.fromtimestamp(fetched).strftime("%d %b %Y, %I:%M %p")
+                  if fetched else "Not fetched yet")
+    subtitle = f"Newest first. Last fetched: {last_fetch}. Click Apply as early as you can."
+    write_results_html(ALERTS_HTML, "New job alerts", subtitle,
                        by_company or [{"name": "No alerts yet", "jobs": [], "people": []}], profile,
                        notice=_stale_html(stale))
 
@@ -2019,7 +2023,7 @@ def cmd_run(args, cfg):
         return
     state = load_state()
     profile = cfg["profile"]
-    found, skipped = 0, {}
+    found, skipped, fetched = 0, {}, False
     # Set on every check, not just at start: "watch" keeps running in the same process.
     _state["workday_blocked"] = {g: p.get("why") or WORKDAY_BUSY for g, p in state["workday"]["pauses"].items()
                                  if time.time() < p.get("paused_until", 0)}
@@ -2033,6 +2037,7 @@ def cmd_run(args, cfg):
             continue
         try:
             _, new, first = check_company(c, profile, ALERT_MAX_AGE_DAYS, state, True, collect)
+            fetched = True
             save_skill_jobs(c["name"], collect, profile)
         except (FetchError, ValueError) as e:
             log(f"{c['name']}: couldn't check ({e})")
@@ -2059,6 +2064,8 @@ def cmd_run(args, cfg):
     stale = stale_companies(cfg["companies"], state)
     warn_stale(cfg, stale, state)
     rank_skills_daily(cfg)
+    if fetched:
+        state["last_fetch"] = int(time.time())
     write_alerts_html(state, profile, stale)
     save_state(state)
     if make_resumes(cfg, state):   # last: writing takes a while, and the job alerts shouldn't wait for it
