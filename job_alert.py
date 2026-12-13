@@ -1110,8 +1110,12 @@ def _refresh_remote_directory():
         pass
 
 
-def load_directory():
-    _refresh_remote_directory()
+COMPANY_TYPES = ["Product", "Service", "Startup"]   # a company can be more than one
+
+
+def load_directory(refresh=True):
+    if refresh:
+        _refresh_remote_directory()
     entries = {}
     for path in (os.path.join(HERE, "companies.json"), REMOTE_DIRECTORY):
         try:
@@ -1121,12 +1125,27 @@ def load_directory():
             continue
         for e in data.get("companies") or []:
             if e.get("name"):
-                entries[norm_name(e["name"])] = e
+                key = norm_name(e["name"])
+                if not e.get("types") and (entries.get(key) or {}).get("types"):   # an older list doesn't have them
+                    e = dict(e, types=entries[key]["types"])
+                entries[key] = e
     index = {}
     for e in entries.values():
         for n in [e["name"]] + list(e.get("aliases") or []):
             index.setdefault(norm_name(n), e)
     return index
+
+
+def company_types(cfg, names):
+    """{company: its types}. The ones the student chose come first, then the built-in list's."""
+    own = {norm_name(c["name"]): c.get("types") for c in cfg["companies"] if c.get("types")}
+    directory, found = load_directory(refresh=False), {}
+    for name in names:
+        key = norm_name(name)
+        types = own.get(key) or (directory.get(key) or {}).get("types") or []
+        if types:
+            found[name] = [t for t in COMPANY_TYPES if t in types]
+    return found
 
 
 def slug_variants(name):
@@ -2465,6 +2484,8 @@ def dashboard_data():
         companies.append({"name": c["name"], "source": label, "url": c.get("careers") or (urls[0] if urls else ""),
                           "state": "stale" if c["name"] in stale else "ok" if label else "links"})
     p = cfg.get("profile") or {}
+    names = {c["name"] for c in companies} | {x["company"] for x in data["jobs"] + data["apps"] + data["contacts"]}
+    data.update(company_types=company_types(cfg, names), all_types=COMPANY_TYPES)
     data.update(companies=companies, resumes_on=_resumes_on(cfg), last_check=state.get("last_fetch"),
                 check_minutes=cfg.get("check_every_minutes", 30), folder=DATA_DIR,
                 profile={"roles": ", ".join(p.get("roles") or []), "level": p.get("level") or "any",
@@ -2493,6 +2514,7 @@ def set_profile(p):
 
 def add_company(p):
     name, link = tracker._required("company")(p.get("name")), tracker._link(p.get("url"))
+    kind = tracker._pick(["", *COMPANY_TYPES])(p.get("type") or "")
     cfg = load_config()
     if any(norm_name(c["name"]) == norm_name(name) for c in cfg["companies"]):
         raise tracker.Problem(f"You're already watching {name}.", 409)
@@ -2508,6 +2530,8 @@ def add_company(p):
             raise tracker.Problem(f"{name} isn't built in. Paste a link to any job on its careers site.", needs_link=True)
         if any(norm_name(c["name"]) == norm_name(company["name"]) for c in cfg["companies"]):
             raise tracker.Problem(f"You're already watching {company['name']}.", 409)
+    if kind:
+        company["types"] = [kind]
     cfg["companies"].append(company)
     save_json(CONFIG_PATH, cfg)
     return {"name": company["name"], "readable": bool(company_urls(company))}

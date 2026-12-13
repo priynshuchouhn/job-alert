@@ -93,7 +93,7 @@ Resumes are saved in the `Job Alert Resumes` folder in your home folder, and lin
 
 ## Which companies work?
 
-About 95 companies are built in, including Google, Amazon, NVIDIA, Salesforce, Adobe, Intel, JPMorgan, Oracle, PayPal, Visa, Cisco, Mastercard, Target, Stripe, Databricks, Swiggy, PhonePe, Razorpay, Meesho, CRED and Paytm. The full list is in `companies.json`.
+About 260 companies are built in, including Google, Amazon, NVIDIA, Salesforce, Adobe, Intel, JPMorgan, Oracle, PayPal, Visa, Cisco, Mastercard, Target, Stripe, Databricks, Swiggy, PhonePe, Razorpay, Meesho, CRED and Paytm. The full list is in `companies.json`.
 
 For a company that isn't built in, type its name anyway. The script looks for its job board on its own and asks you to confirm. If it still can't find it, it asks you to paste one job link from the company's careers site. You only do that once.
 
@@ -134,6 +134,6 @@ Use quotes or commas for names with spaces: `search "Goldman Sachs"`.
 
 ### For whoever shares this with students
 
-- To add or fix a company, edit `companies.json`. Use `url` for a job-board link, `urls` for several job sites, or `careers` alone for a site that can't be read.
+- To add or fix a company, edit `companies.json`. Use `url` for a job-board link, `urls` for several job sites, or `careers` alone for a site that can't be read. `types` is `Product`, `Service`, `Startup` or more than one. The dashboard shows it and can filter by it.
 - Every copy of the script downloads `companies.json` from this GitHub repository once a day (`DIRECTORY_URL` near the top of `job_alert.py`). So when you push a change to `companies.json`, students get it automatically, without downloading again.
 - Supported job sites: Workday, Greenhouse, Lever, Ashby, SmartRecruiters, Oracle Recruiting, Amazon and Google.

@@ -213,3 +213,4 @@ tr.plain{cursor:default}.agenda{display:none}
 .sug button{display:grid;place-items:center;width:24px;height:24px;border-radius:5px;color:var(--ink3);flex:none}.sug button:hover{background:var(--line);color:var(--ink)}
 @media(max-width:860px){.sug [role=option]{min-height:40px}.sug button{width:32px;height:32px}}
 .firms .share .num{min-width:3ch;text-align:right}.card>header:has(.hint){padding-top:12px;padding-bottom:12px}.card>header .hint{margin-top:2px;font-weight:400}
+@media(max-width:860px){.cos td,.cos th{padding-left:8px;padding-right:8px}.cos td:first-child,.cos th:first-child{padding-left:14px}.cos .btn{padding:0 6px}}

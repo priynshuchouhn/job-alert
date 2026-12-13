@@ -5,8 +5,8 @@ import { NAV, NEXT, STEP, pages, sidebar, model, reader, application, history, s
 let m = null;                 // the data (see model in pages.js)
 let drawerApp = null;         // the application open in the side panel, in full
 let drawnDay = iso(new Date());
-const S = { page: 'overview', more: false, tab: 'New', q: '', company: '', place: '', years: '', source: '', age: '', sort: 'newest', job: null, jobRows: STEP,
-  view: 'table', aq: '', st: '', key: 'updated', dir: -1, appRows: STEP, cq: '', rq: '', rc: '', skills: null, skillsFor: null, sk: '', sq: '', sg: '', sco: '', skill: '', news: false, firm: '', firms: false, month: iso(new Date()).slice(0, 7), details: new Map() };
+const S = { page: 'overview', more: false, tab: 'New', q: '', company: '', ctype: '', place: '', years: '', source: '', age: '', sort: 'newest', job: null, jobRows: STEP,
+  view: 'table', aq: '', st: '', key: 'updated', dir: -1, appRows: STEP, cq: '', ct: '', rq: '', rc: '', skills: null, skillsFor: null, sk: '', sq: '', sg: '', sco: '', skill: '', news: false, firm: '', firms: false, month: iso(new Date()).slice(0, 7), details: new Map() };
 const drawer = $('#drawer'), modal = $('#modal'), main = $('#main'), narrow = matchMedia('(max-width:860px)'), dark = matchMedia('(prefers-color-scheme:dark)');
 
 // --------------------------------------------------------------- talking to the helper
@@ -239,7 +239,7 @@ function askMoved(id) {   // their profile has just opened in a new tab
   if (ask) toast(ask, [['Yes', () => movePerson(id, NEXT[p.stage][0])]], true);
 }
 const companyForm = name => form({ title: 'Add company', button: 'Add company', note: 'For a company that isn\'t built in, paste a link to any job on its careers site.',
-  fields: [{ name: 'name', label: 'Company', value: name }, { name: 'url', label: 'Job link (optional)', type: 'url', hint: 'https://' }],
+  fields: [{ name: 'name', label: 'Company', value: name }, { name: 'url', label: 'Job link (optional)', type: 'url', hint: 'https://' }, { name: 'type', label: 'Type', type: 'select', options: [['', 'Pick one if you know it'], ...m.all_types] }],
   save: async v => { const r = await must('add_company', v); toast(r.readable ? `Watching ${r.name} from the next check.` : `${r.name} added, but its careers site can't be checked automatically.`); } });
 const confirmThen = (title, note, button, run, done, danger = true) => form({ title, note, button, danger, fields: [], save: async () => { await run(); toast(done); } });
 
@@ -294,13 +294,13 @@ const DO = {
   'add-app': addApp, 'add-company': () => companyForm(), 'add-interview': b => interviewForm(null, b.dataset.for), 'add-followup': b => followupForm(null, b.dataset.for),
   'toggle-firms': () => { S.firms = !S.firms; draw(); }, 'toggle-news': () => { S.news = !S.news; draw(); }, 'reload-skills': () => { S.skills = S.skillsFor = null; draw(); }, 'clear-skills': () => { S.sk = S.sq = S.sg = S.sco = ''; draw(); },
   'add-person': b => personForm(null, { company: b.dataset.company, job: b.dataset.about }), 'clear-people': () => { S.rq = S.rc = ''; draw(); },
-  'clear-jobs': () => { Object.assign(S, { q: '', company: '', place: '', years: '', source: '', age: '', tab: 'All' }); draw(); }, 'clear-apps': () => { S.aq = S.st = ''; draw(); },
+  'clear-companies': () => { S.cq = S.ct = ''; draw(); }, 'clear-jobs': () => { Object.assign(S, { q: '', company: '', ctype: '', place: '', years: '', source: '', age: '', tab: 'All' }); draw(); }, 'clear-apps': () => { S.aq = S.st = ''; draw(); },
 };
 const find = (list, id) => m[list].find(x => x.id === Number(id));
 /** data-<name>="value" on a button runs the matching line here. */
 const CLICK = {
   do: (v, b) => DO[v](b), go: (v, b) => go(v, b.dataset.st === undefined ? {} : { st: b.dataset.st }), save: v => saveJob(v), hide: v => hideJob(v), resume: v => makeResume(v), rewrite: v => rewriteResume(v), unresume: v => deleteResume(v), apply: v => setTimeout(askApplied, 300, v),
-  job: v => { const j = m.job(v); Object.assign(S, { tab: j.hidden || m.appOf(j) ? 'All' : 'New', job: v, q: '', company: '', place: '', years: '', source: '', age: '' }); go('alerts'); if (narrow.matches) setTimeout(jobDrawer, 50, v); },
+  job: v => { const j = m.job(v); Object.assign(S, { tab: j.hidden || m.appOf(j) ? 'All' : 'New', job: v, q: '', company: '', ctype: '', place: '', years: '', source: '', age: '' }); go('alerts'); if (narrow.matches) setTimeout(jobDrawer, 50, v); },
   pick: v => { S.job = v; if (S.details.get(v)?.error) S.details.delete(v); draw(); if (narrow.matches) jobDrawer(v); },
   person: v => personForm(m.person(v)), step: (v, b) => movePerson(v, b.dataset.to), profile: v => setTimeout(askMoved, 300, v),
   sktab: v => { S.sk = v; draw(true); }, skill: v => { S.skill = S.skill === v ? '' : v; draw(); document.querySelector(`button[data-skill="${CSS.escape(v)}"]`)?.focus({ preventScroll: true }); },
