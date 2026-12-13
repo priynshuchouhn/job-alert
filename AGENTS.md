@@ -85,5 +85,6 @@ A project with `"hide_status": true` never has its launch status on a resume. `c
 
 - Don't scrape LinkedIn or collect people's details. The script only builds LinkedIn search links that the student opens while signed in. `contacts` in `tracker.db` holds only people the student typed in. `saved_companies` there holds company names typed in for them, and isn't the watch list. Don't fill it from LinkedIn, and don't add automatic messages.
 - Don't lower `WORKDAY_GAP` or set checks more often than every 30 minutes. Keep the load on careers sites low.
+- Don't try to get past Darwinbox's security check (it answers scripts with "you have been blocked"), and don't read `/services/` on SuccessFactors sites: their robots.txt rules it out. That's why Wipro and HCLTech are links only.
 - Don't edit `companies.json` unless the student asks. Use `add --url` for their own companies.
 - If a company says "Workday's security check is refusing this script", nothing is wrong with the setup, and checking less often probably won't help. It depends on the Workday server group (`wd1`, `wd5`...). The background checks pause that group for 1 to 3 hours, then retry. Companies that couldn't be read for a day are listed at the top of `alerts.html`. Suggest job alerts on the company's own careers site.

@@ -49,6 +49,8 @@ export const mark = (status, size = 14) => {
     : ring + (status === 'Withdrawn' ? `<path d="M5 8h6" stroke="${c}" stroke-width="1.6"/>` : fill ? `<circle cx="8" cy="8" r="2" fill="none" stroke="${c}" stroke-width="4" stroke-dasharray="${(fill * 12.566).toFixed(2)} 20" transform="rotate(-90 8 8)"/>` : '');
   return new Safe(`<svg width="${size}" height="${size}" viewBox="0 0 16 16" aria-hidden="true">${inside}</svg>`);
 };
+/** A company's types: ['Product', 'Startup'] as small badges. The word is always there, so color isn't the only clue. */
+export const types = list => html`<span class="types">${list.map(t => html`<span class="type" data-type="${t}">${t}</span>`)}</span>`;
 export const status = s => html`<span class="st">${mark(s)}${s}</span>`;
 export const initials = (company, big) => {
   const letters = company.split(/\s+/).filter(w => /^[\p{L}\p{N}]/u.test(w)).map(w => [...w][0]).join('').slice(0, 2).toUpperCase() || '?';

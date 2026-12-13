@@ -2,12 +2,14 @@
   --bg:#f6f7f8;--panel:#fff;--sunk:#f0f2f4;--hover:#f3f5f7;--line:#e3e6ea;--line2:#cfd4da;
   --ink:#16191d;--ink2:#4b535d;--ink3:#69727d;--accent:#2557c7;--accent-soft:#e9effc;--on-accent:#fff;
   --saved:#69727d;--applied:#2557c7;--assessment:#7546b8;--interview:#a4610a;--offer:#1c7a4b;--rejected:#b23a36;--withdrawn:#69727d;
+  --product:#0b6670;--product-soft:#e0f1f2;--service:#59600f;--service-soft:#eff0d8;--startup:#96306c;--startup-soft:#f9e7f1;
   --late:#b23a36;--late-soft:#fbeeed;--shadow:0 1px 2px rgba(20,25,32,.05);--pop:0 12px 40px rgba(20,25,32,.18),0 2px 6px rgba(20,25,32,.08);
   --s1:4px;--s2:8px;--s3:12px;--s4:16px;--s5:24px;--s6:32px;color-scheme:light}
 [data-theme=dark]{
   --bg:#111316;--panel:#181b1f;--sunk:#1f2328;--hover:#1f2328;--line:#282d33;--line2:#3a4149;
   --ink:#eceef0;--ink2:#b3bac2;--ink3:#8f98a2;--accent:#8aaef7;--accent-soft:#1d2a45;--on-accent:#0e1420;
   --saved:#8f98a2;--applied:#8aaef7;--assessment:#bd9cf0;--interview:#e0a552;--offer:#62c592;--rejected:#ee8f8a;--withdrawn:#8f98a2;
+  --product:#74d0d8;--product-soft:#14302f;--service:#ced17c;--service-soft:#2c2d18;--startup:#f19cca;--startup-soft:#381e2e;
   --late:#ee8f8a;--late-soft:#361f20;--shadow:none;--pop:0 16px 48px rgba(0,0,0,.6);color-scheme:dark}
 *{box-sizing:border-box}
 html,body{margin:0;height:100%}
@@ -214,3 +216,8 @@ tr.plain{cursor:default}.agenda{display:none}
 @media(max-width:860px){.sug [role=option]{min-height:40px}.sug button{width:32px;height:32px}}
 .firms .share .num{min-width:3ch;text-align:right}.card>header:has(.hint){padding-top:12px;padding-bottom:12px}.card>header .hint{margin-top:2px;font-weight:400}
 @media(max-width:860px){.cos td,.cos th{padding-left:8px;padding-right:8px}.cos td:first-child,.cos th:first-child{padding-left:14px}.cos .btn{padding:0 6px}}
+.types{display:inline-flex;flex-wrap:wrap;gap:4px;vertical-align:middle}
+.type{font-size:11.5px;line-height:18px;font-weight:550;padding:0 7px;border-radius:5px;white-space:nowrap;color:var(--ink2);background:var(--sunk)}
+.type[data-type=Product]{color:var(--product);background:var(--product-soft)}
+.type[data-type=Service]{color:var(--service);background:var(--service-soft)}
+.type[data-type=Startup]{color:var(--startup);background:var(--startup-soft)}

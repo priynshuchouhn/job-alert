@@ -86,6 +86,7 @@ UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
 TIMEOUT = 30
 WORKDAY_GAP = 4.0           # seconds between Workday requests
 WORKDAY_MAX_PAGES = 5       # 20 jobs a page, newest first
+SF_MAX_PAGES = 8           # SuccessFactors search pages to read per site (10 to 50 jobs each)
 MAX_DETAIL_FETCHES = 12     # job descriptions downloaded per company per check
 MAX_DESC_CHARS = 20000      # of each description kept for the results and alerts pages
 ALERT_MAX_AGE_DAYS = 1      # for sites we only read the newest jobs of, alert on jobs this fresh
@@ -512,9 +513,19 @@ def detect_source(url):
     if host == "careers.google.com" or (host.endswith("google.com") and "careers" in u.path):
         return {"ats": "google", "key": "google", "label": "Google Careers"}
 
+    if host.endswith(".keka.com") and host not in ("www.keka.com", "app.keka.com", "help.keka.com", "cdn.keka.com"):
+        return {"ats": "keka", "key": f"keka:{host.split('.')[0]}", "label": "Keka", "host": host}
+    # SuccessFactors runs on the company's own address (careers.ey.com/ey), so go by the shape of the link.
+    m = re.match(r"((?:/[^/]+)?)/(?:search/?$|job/[^/]+/\d{6,}/?$)", u.path)
+    if m and re.search(r"career|jobs", host):
+        return {"ats": "successfactors", "key": f"successfactors:{host}{m.group(1).lower()}",
+                "label": "SuccessFactors", "host": host, "base": f"https://{host}{m.group(1)}"}
+    if re.search(r"(^|\.)darwinbox\.(in|com)$", host):
+        raise ValueError("Darwinbox's security check refuses scripts, so its job sites can't be read.")
+
     raise ValueError("This careers site isn't supported. Links that work contain myworkdayjobs.com, "
-                     "greenhouse.io, lever.co, ashbyhq.com, smartrecruiters.com, oraclecloud.com, "
-                     "amazon.jobs or google.com/about/careers.")
+                     "greenhouse.io, lever.co, ashbyhq.com, smartrecruiters.com, oraclecloud.com, keka.com, "
+                     "amazon.jobs or google.com/about/careers. A job link from a SuccessFactors site works too.")
 
 
 def workday_days(s):
@@ -792,13 +803,109 @@ def fetch_google(src, ctx):
     return out
 
 
-FETCHERS = {"workday": fetch_workday, "greenhouse": fetch_greenhouse, "lever": fetch_lever,
+def fetch_keka(src, ctx):
+    """Keka (Indian startups). The careers page names the list of jobs to ask for."""
+    site = f"https://{src['host']}/careers"
+    lists = ctx.get("cache", {}).setdefault("keka_lists", {})
+
+    def read():
+        if src["key"] not in lists:
+            m = re.search(r"(?:/ats/documents/|/embedjobs/(?:[a-z]+/)*)([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})",
+                          http(site + "/", want="text"), re.I)
+            if not m:
+                raise FetchError(f"{src['host']} has no public job list")
+            lists[src["key"]] = m.group(1)
+        return http(f"{site}/api/embedjobs/default/active/{lists[src['key']]}")
+
+    cached = src["key"] in lists
+    try:
+        data = read()
+    except FetchError:
+        lists.pop(src["key"], None)
+        if not cached:
+            raise
+        data = read()   # the company may have replaced its careers page
+    out = []
+    for j in data if isinstance(data, list) else []:
+        locs = [", ".join(dict.fromkeys(x for x in (l.get("city") or l.get("name"), l.get("state"), l.get("countryName"))
+                                        if x)) for l in j.get("jobLocations") or []]
+        desc = html_to_text(j.get("description"))
+        out.append(mkjob(j["id"], html.unescape(j.get("title") or ""), " | ".join(l for l in locs if l), f"{site}/jobdetails/{j['id']}",
+                         posted=parse_iso(j.get("publishedOn")),
+                         text=f"Experience: {j.get('experience') or ''}\n{desc}", desc=desc))
+    return out
+
+
+def _sf_date(s):
+    s = re.sub(r"\s+", " ", s or "").strip()
+    for f in ("%b %d, %Y", "%d %b %Y", "%B %d, %Y", "%d %B %Y", "%d-%b-%Y", "%Y-%m-%d"):
+        try:
+            return datetime.strptime(s, f).date()
+        except ValueError:
+            pass
+    return None
+
+
+def _sf_place(s):
+    """"Pune, MH, IN, 411045" ends in the country's code. Spell out India ("IN" can also be Indiana)."""
+    s = re.sub(r"\s+", " ", html.unescape(s or "")).strip()
+    codes = list(re.finditer(r"(?:^|(?<=, ))[A-Z]{2}(?=,|$)", s))
+    return s[:codes[-1].start()] + "India" + s[codes[-1].end():] if codes and codes[-1].group() == "IN" else s
+
+
+def fetch_successfactors(src, ctx):
+    """SAP SuccessFactors career sites (Deloitte, EY, SAP...): their normal search page, newest first.
+    Their robots.txt rules out /services/, so sites that only list jobs through it aren't supported."""
+    out, ids, today = [], set(), now_utc().date()
+    known = (ctx.get("cache", {}).get("seen") or {}).get(src["key"]) or {}
+    place = "&locationsearch=India" if ctx.get("country") == "IND" else ""
+    for page in range(SF_MAX_PAGES):
+        if page:
+            time.sleep(1)
+        text = http(f"{src['base']}/search/?q={place}&sortColumn=referencedate&sortDirection=desc&locale=en_US"
+                    f"&startrow={len(ids)}", want="text")
+        rows = re.split(r'<(?:tr|li)\b[^>]*class="(?:data-row|job-tile job-id)', text)[1:]
+        if not page and not rows and "noresults" not in text:
+            raise FetchError(f"{src['host']} doesn't show its jobs in a way this script can read")
+        before, ages = len(ids), []
+        for row in rows:
+            m = re.search(r'href="([^"]*/job/[^"]*?/(\d{6,})/?)[^"]*"[^>]*>\s*([^<]+)', row)
+            if not m or m.group(2) in ids:
+                continue
+            ids.add(m.group(2))
+            date = re.search(r'(?:class="jobDate[^"]*"|id="[^"]*section-date-value")[^>]*>\s*([^<]+)', row)
+            # The narrow-screen copy starts with an empty wrapper, so take the first one with text.
+            place_text = next((t for t in re.findall(r'(?:class="jobLocation[^"]*"|id="[^"]*section-location-value")[^>]*>\s*([^<]*)',
+                                                     row) if t.strip() not in ("", "Location")), "")
+            posted = _sf_date(date.group(1)) if date else None
+            days = (today - posted).days if posted else None
+            if days is None and known and m.group(2) not in known and sum(i in known for i in ids) >= 5:
+                continue   # no dates here: an unseen job below ones we know is an old one moving up, not a new one
+            ages.append(days)
+            out.append(mkjob(m.group(2), html.unescape(m.group(3)), _sf_place(place_text),
+                             urllib.parse.urljoin(src["base"] + "/", html.unescape(m.group(1))), age_days=days))
+        dated = [a for a in ages if a is not None]
+        if len(ids) == before or (dated and max(dated) > ctx["days"]):
+            break
+        if not dated and sum(i in known for i in ids) >= 5:
+            break
+    return out
+
+
+def detail_successfactors(src, job):
+    text = http(job["url"], want="text")
+    m = re.search(r'<[^>]+class="jobdescription"[^>]*>(.*?)(?:<[^>]+class="[^"]*(?:applylink|job-footer|jobmarkets)|<footer|$)',
+                  text, re.S)
+    return html_to_text(m.group(1)) if m else "", ""
+
+
+FETCHERS = {"keka": fetch_keka, "successfactors": fetch_successfactors, "workday": fetch_workday, "greenhouse": fetch_greenhouse, "lever": fetch_lever,
             "ashby": fetch_ashby, "smartrecruiters": fetch_smartrecruiters,
             "oracle": fetch_oracle, "amazon": fetch_amazon, "google": fetch_google}
 DETAILS = {"workday": detail_workday, "greenhouse": detail_greenhouse,
-           "smartrecruiters": detail_smartrecruiters, "oracle": detail_oracle}
+           "smartrecruiters": detail_smartrecruiters, "oracle": detail_oracle, "successfactors": detail_successfactors}
 # Sites where we read every open job (so any job we haven't seen is new).
-FULL_BOARD = {"greenhouse", "lever", "ashby", "smartrecruiters"}
+FULL_BOARD = {"greenhouse", "lever", "ashby", "smartrecruiters", "keka"}
 
 
 # --------------------------------------------------------------------------- #
@@ -1126,6 +1233,8 @@ def load_directory(refresh=True):
         for e in data.get("companies") or []:
             if e.get("name"):
                 key = norm_name(e["name"])
+                if company_urls(entries.get(key) or {}) and not company_urls(e):
+                    continue   # an older list, from before this site could be read
                 if not e.get("types") and (entries.get(key) or {}).get("types"):   # an older list doesn't have them
                     e = dict(e, types=entries[key]["types"])
                 entries[key] = e
