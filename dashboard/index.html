@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Job Alert</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Ccircle cx='8' cy='8' r='6.2' fill='none' stroke='%232557c7' stroke-width='1.8'/%3E%3Ccircle cx='8' cy='8' r='2' fill='none' stroke='%232557c7' stroke-width='4' stroke-dasharray='9.42 20' transform='rotate(-90 8 8)'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="app.css">
+<script type="module" src="app.js"></script>
+</head>
+<body>
+<div class="boot" id="boot"><span class="spin"></span>Loading your dashboard</div>
+<div class="top" hidden><button class="btn bare ico" data-do="menu" aria-label="Menu" aria-expanded="false" aria-controls="side"></button><span id="topname"></span></div>
+<div class="app" hidden>
+  <nav class="side" id="side" aria-label="Main"></nav>
+  <main class="main" id="main" tabindex="-1"></main>
+</div>
+<dialog class="drawer" id="drawer"><div class="inner" style="display:contents"></div></dialog>
+<dialog class="modal" id="modal"><div class="inner"></div></dialog>
+<div class="toast" id="toast" popover="manual" role="status"></div>
+<noscript>This dashboard needs JavaScript. Your alerts are also in alerts.html.</noscript>
+</body>
+</html>

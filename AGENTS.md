@@ -42,6 +42,7 @@ First check the version with `python3 --version` (Windows: `py -3 --version`). I
 
 | Command | What it does |
 |---|---|
+| `python3 job_alert.py dashboard` | Open the dashboard: alerts, application tracker, interviews, follow-ups, analytics |
 | `python3 job_alert.py today --days 7 --no-open` | Jobs from the past week, printed only |
 | `python3 job_alert.py search "Company" --exp fresher --days 3` | One-off search, saves nothing |
 | `python3 job_alert.py skills` | Skills the matching jobs ask for, ranked; opens `skills.html` |
@@ -60,13 +61,29 @@ Resumes (`resume.py`) need `OPENROUTER_API_KEY` in a `.env` file in this folder,
 
 That button sends the click to a helper (`job_alert.py serve`) on 127.0.0.1. Its port and key are in `~/.job-alert/helper.json`. `install` starts it. If the button opens a page that can't be reached, run `install` again.
 
+Every resume goes through `check` (claims the facts don't back up are removed) and `review` (numbers in each job, enough bullets for the current job, the job's language near the top, length, filler). Broken rules go back to the model up to `REWRITES` times, and any left are shown to the student. `tidy` first puts right what code can, for free (filler words, a lost "+" or "about", repeats, order). A repair asks only for the broken parts, with the same opening messages and the same answer format, because Claude's cache is lost if either changes. New rules belong there, not only in `RULES`: the model can ignore an instruction.
+
+In the saved answers, a project's `facts` are what the student did and `metrics` are numbers about the whole product (users, orders). Keep them apart: resumes may use `metrics` only to describe where the work ran, and `resume.py` rejects wording that presents them as the student's result.
+
+A project with `"hide_status": true` never has its launch status on a resume. `check` rejects wording that says it isn't launched, and wording that suggests it's live.
+
+## The dashboard
+
+- `tracker.py`: storage (`~/.job-alert/tracker.db`) and every rule for changing it. `jobs` is what the checks found. The other tables are the student's, and a check must never write to them.
+- `dashboard/`: the pages. `ui.js` has the building blocks, `pages.js` draws each page, `app.js` handles clicks and saving. No framework or build step. Put text into pages only through the `html` template, which escapes it.
+- `job_alert.py`: `sync_tracker` copies new alerts in, and the helper serves the pages and `/api/`. The dashboard's address holds the helper's key, so don't post or share it.
+- The Skills page gets its data from `skills_data` (`/api/skills`): the ranking in `skills.db`, compared with the student's saved background. It only reads.
+- `install` copies all of this to `~/.job-alert/app/`. Run it again after changing the code.
+
 ## Don'ts
 
+- Don't delete or edit `tracker.db` by hand, and don't add, change or remove the student's applications without asking.
+
 - Don't put anything in the resume answers that the student hasn't confirmed, and don't loosen the checks in `resume.py` that drop unsupported claims.
-- Don't click **Generate resume** or run `resume make` for the student without asking: each one costs them money. Don't remove the helper's key, Host or Origin checks, or let it listen on anything but 127.0.0.1.
+- Don't click **Generate resume** or **Regenerate**, or run `resume make` for the student without asking: each one costs them money. Don't remove the helper's key, Host or Origin checks, or let it listen on anything but 127.0.0.1.
 - Don't ask for the OpenRouter key in chat, print it, or commit `.env`. This repository may be public, so never add the student's details to it either.
 
-- Don't scrape LinkedIn or collect people's details. The script only builds LinkedIn search links that the student opens while signed in.
+- Don't scrape LinkedIn or collect people's details. The script only builds LinkedIn search links that the student opens while signed in. `contacts` in `tracker.db` holds only people the student typed in. Don't fill it from LinkedIn, and don't add automatic messages.
 - Don't lower `WORKDAY_GAP` or set checks more often than every 30 minutes. Keep the load on careers sites low.
 - Don't edit `companies.json` unless the student asks. Use `add --url` for their own companies.
 - If a company says "Workday's security check is refusing this script", nothing is wrong with the setup, and checking less often probably won't help. It depends on the Workday server group (`wd1`, `wd5`...). The background checks pause that group for 1 to 3 hours, then retry. Companies that couldn't be read for a day are listed at the top of `alerts.html`. Suggest job alerts on the company's own careers site.

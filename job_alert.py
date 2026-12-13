@@ -61,6 +61,8 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
 import resume
+import tracker
+from tracker import job_key
 
 # Optional, for whoever hands this script out: put a link to your own copy of
 # companies.json here (for example a GitHub "raw" link). Every copy of the
@@ -74,6 +76,7 @@ STATE_PATH = os.path.join(DATA_DIR, "state.json")
 RESULTS_HTML = os.path.join(DATA_DIR, "results.html")
 ALERTS_HTML = os.path.join(DATA_DIR, "alerts.html")
 SKILLS_HTML = os.path.join(DATA_DIR, "skills.html")
+DASHBOARD_DIR = os.path.join(HERE, "dashboard")
 SKILLS_DB = os.path.join(DATA_DIR, "skills.db")
 LOG_PATH = os.path.join(DATA_DIR, "log.txt")
 REMOTE_DIRECTORY = os.path.join(DATA_DIR, "companies.remote.json")
@@ -1039,16 +1042,46 @@ def check_company(company, profile, days, state, only_new=False, collect=None):
 # --------------------------------------------------------------------------- #
 # LinkedIn: links the student opens while signed in (we don't scrape LinkedIn)
 # --------------------------------------------------------------------------- #
-def people_links(company, profile):
-    q = lambda s: "https://www.linkedin.com/search/results/people/?keywords=" + urllib.parse.quote(s)
+NOT_A_CITY = {"india", "ind", "in", "usa", "us", "uk", "remote", "hybrid", "onsite", "on-site", "office", "anywhere",
+              "multiple locations", "various locations", "home based", "work from home", "apac", "asia"}
+CITY_NAMES = {"bangalore": "Bengaluru", "blr": "Bengaluru", "gurgaon": "Gurugram"}   # as LinkedIn writes them
+
+
+def cities_in(*locations):
+    """The cities in job locations, such as "BENGALURU, KARNATAKA, India" or "India - Pune | India - Hyderabad"."""
+    out = []
+    for place in re.split(r"\s*[|;]\s*", " | ".join(x for x in locations if x)):
+        for word in re.split(r"\s*,\s*|\s+[-\u2013]\s+|[()]", place):
+            word = word.strip()
+            if not word or word.lower() in NOT_A_CITY or re.search(r"\d", word) or len(word) > 30:
+                continue
+            city = CITY_NAMES.get(word.lower()) or (word.title() if word.isupper() or word.islower() else word)
+            if city not in out:
+                out.append(city)
+            break
+    return out
+
+
+def people_links(company, profile, *locations):
+    """Searches for people who could refer the student, in the cities of these jobs if they name any."""
+    search = "https://www.linkedin.com/search/results/people/?"
+    q = lambda s: search + "keywords=" + urllib.parse.quote(s)
     role = profile.get("role_label") or "software engineer"
     region = "India" if country_hint(profile) == "IND" else ((profile.get("locations") or [""])[0])
     links = []
     if profile.get("college"):
         links.append((f"Alumni from {profile['college']}", q(f"{company} {profile['college']}")))
     nice = " ".join(w.upper() if len(w) <= 3 and w not in ("and", "of") else w.capitalize() for w in role.split())
-    links.append((f"{nice}s at {company}", q(f"{company} {role} {region}".strip())))
-    links.append((f"Recruiters at {company}", q(f"{company} recruiter {region}".strip())))
+    cities = cities_in(*locations)[:3]
+    for city in cities:
+        links.append((f"{nice}s in {city}", q(f"{company} {role} {city}")))
+        links.append((f"Recruiters in {city}", q(f"{company} recruiter {city}")))
+        links.append((f"Anyone in {city}", q(f"{company} {city}")))
+    if not cities:
+        links.append((f"{nice}s at {company}", q(f"{company} {role} {region}".strip())))
+        links.append((f"Recruiters at {company}", q(f"{company} recruiter {region}".strip())))
+    # network F: first-degree connections only
+    links.append((f"People you know at {company}", q(company) + "&network=" + urllib.parse.quote('["F"]')))
     return links
 
 
@@ -1366,7 +1399,7 @@ def _resume_html(url, link=None):
     if not r:
         return _resume_button(url, "Generate resume") if RESUME_BUTTONS else ""
     if r["status"] == "ready":
-        link = link or (lambda p: pathlib.Path(p).as_uri())
+        alerts_page, link = not link, link or (lambda p: pathlib.Path(p).as_uri())
         files = "".join(f'<a class="b" href="{e(link(p))}" target="_blank">{label}</a>'
                         for p, label in ((r["pdf"], "Resume (PDF)"), (r["docx"], "Edit in Word")) if p and os.path.exists(p))
         if not files and RESUME_BUTTONS:   # the student deleted them
@@ -1374,7 +1407,17 @@ def _resume_html(url, link=None):
         total = len(r["matched"]) + len(r["missing"])
         gaps = (f'<div class="meta">Resume has {len(r["matched"])} of the {total} skills this job names.'
                 + (f' Not on it: {e(", ".join(r["missing"]))}.' if r["missing"] else "") + "</div>" if total else "")
-        return files + gaps
+        gaps += "".join(f'<div class="meta">Check before you send it: {e(n)}.</div>' for n in r["notes"])
+        failed = f'<div class="meta">A new one couldn\'t be written: {e(r["error"])}. This one is unchanged.</div>' if r["error"] else ""
+        if RESUME_BUTTONS:
+            files += (f'<a href="{e(helper_url("job", job_key(url)))}" target="_blank">Regenerate or delete</a>' if alerts_page else
+                      f'<form class="r" method="post" action="{e(helper_url("job", job_key(url), "again-%s" % r["made"]))}">'
+                      '<button class="b">Regenerate</button></form>'
+                      f'<form class="r" method="post" action="{e(helper_url("job", job_key(url), "delete"))}">'
+                      '<button class="b">Delete</button></form>'
+                      '<div class="meta">Regenerating takes a minute or two and uses your OpenRouter credit. Either way, this '
+                      'resume moves to the Deleted folder inside Job Alert Resumes.</div>')
+        return files + failed + gaps
     if r["status"] == "waiting":
         return (_resume_button(url, "Resume: see progress") if RESUME_BUTTONS else
                 '<div class="meta">Your resume for this job is being written.</div>')
@@ -1418,6 +1461,7 @@ def write_results_html(path, heading, subtitle, blocks, profile, notice=""):
              f"<meta name='viewport' content='width=device-width,initial-scale=1'>"
              f"<title>{e(heading)}</title><style>{CSS}</style></head><body><main>"
              f"<h1>{e(heading)}</h1><p class='sub'>{e(subtitle)}"
+             + (f" <a href='{e(helper_url(''))}'>Open your dashboard</a>" if os.path.exists(HELPER_PATH) else "")
              + (" <a href='skills.html'>See the skills these jobs ask for</a>" if os.path.exists(SKILLS_HTML) else "")
              + f"</p>{notice}"]
     for b in with_jobs:
@@ -1480,8 +1524,7 @@ def warn_stale(cfg, stale, state):
 def write_alerts_html(state, profile, stale=()):
     global RESUME_BUTTONS
     try:
-        RESUME_BUTTONS = (resume_settings(load_config())["enabled"] and os.path.exists(resume.DB_PATH)
-                          and not resume.missing_sections(resume.load_answers()))
+        RESUME_BUTTONS = _resumes_on(load_config())
         _write_alerts_html(state, profile, stale)
     finally:
         RESUME_BUTTONS = False
@@ -1491,7 +1534,7 @@ def _write_alerts_html(state, profile, stale):
     by_company = []
     for a in reversed(state["alerts"]):
         by_company.append({"name": f"{a['company']} - {a['when']}", "label": "",
-                           "jobs": [a["job"]], "people": [tuple(p) for p in a["people"]]})
+                           "jobs": [a["job"]], "people": people_links(a["company"], profile, a["job"].get("location"))})
     fetched = state.get("last_fetch")
     last_fetch = (datetime.fromtimestamp(fetched).strftime("%d %b %Y, %I:%M %p")
                   if fetched else "Not fetched yet")
@@ -1723,6 +1766,43 @@ def skill_news_text(news, limit=3):
     return " ".join(parts)
 
 
+def _count_skills(con, key):
+    """(jobs of the last SKILL_DAYS days, [(skill, jobs, companies, score, numbers of its jobs)], most wanted first)."""
+    jobs = con.execute("SELECT id, company, title, location, url, posted FROM jobs WHERE profile=? "
+                       "AND posted >= ? ORDER BY posted DESC", (key, int(time.time()) - SKILL_DAYS * 86400)).fetchall()
+    number = {j[0]: i for i, j in enumerate(jobs)}
+    wanted = {}
+    for job_id, skill in con.execute("SELECT job_id, skill FROM job_skills WHERE profile=?", (key,)):
+        if job_id in number:
+            wanted.setdefault(skill, []).append(number[job_id])
+    companies = len({j[1] for j in jobs})
+    rows = []
+    for skill, idx in wanted.items():
+        n = len({jobs[i][1] for i in idx})
+        rows.append((skill, len(idx), n, (len(idx) / len(jobs) + n / companies) / 2, sorted(idx)))
+    rows.sort(key=lambda x: (-x[3], -x[1], x[0]))
+    return jobs, rows
+
+
+def _skills_report(con, key, jobs, rows):
+    """What the skills pages show: the ranking with its jobs and the change since a week ago, and this week's news."""
+    today = _today()
+    news = con.execute("SELECT day, skill, kind, rank, was, jobs FROM skill_news WHERE profile=? AND day>? "
+                       "ORDER BY day DESC, rank", (key, f"{datetime.now() - timedelta(days=SKILL_NEWS_DAYS):%Y-%m-%d}")
+                       ).fetchall()
+    # Compare with a week ago, or the oldest ranking if there isn't one from then.
+    week = f"{datetime.now() - timedelta(days=7):%Y-%m-%d}"
+    days = [d for (d,) in con.execute("SELECT DISTINCT day FROM rankings WHERE profile=? AND day < ? "
+                                      "ORDER BY day", (key, today))]
+    before = max([d for d in days if d <= week], default=days[0] if days else None)
+    old = dict(con.execute("SELECT skill, rank FROM rankings WHERE profile=? AND day=?", (key, before)))
+    category = {name: cat for name, cat, _ in SKILL_RES}
+    return {"jobs": [{"t": j[2], "c": j[1], "l": j[3], "u": j[4], "p": j[5]} for j in jobs],
+            "skills": [{"n": x[0], "g": category.get(x[0], ""), "j": x[4], "r": i, "o": old.get(x[0])}
+                       for i, x in enumerate(rows, 1)],
+            "before": f"{datetime.strptime(before, '%Y-%m-%d'):%d %b}" if before else None}, news
+
+
 def rank_skills(profile):
     """Ranks skills over the matching jobs of the last SKILL_DAYS days and writes the page.
     Half the score is the share of jobs asking for a skill, half the share of companies, so
@@ -1743,42 +1823,17 @@ def rank_skills(profile):
         con.execute("DELETE FROM skills")
         con.executemany("INSERT INTO skills VALUES (?,?)", [(name, cat) for name, cat, _ in SKILL_RES])
 
-        jobs = con.execute("SELECT id, company, title, location, url, posted FROM jobs WHERE profile=? "
-                           "AND posted >= ? ORDER BY posted DESC", (key, now - SKILL_DAYS * 86400)).fetchall()
+        jobs, rows = _count_skills(con, key)
         con.execute("DELETE FROM rankings WHERE day=? AND profile=?", (today, key))
-        number = {j[0]: i for i, j in enumerate(jobs)}
-        wanted = {}
-        for job_id, skill in con.execute("SELECT job_id, skill FROM job_skills WHERE profile=?", (key,)):
-            if job_id in number:
-                wanted.setdefault(skill, []).append(number[job_id])
-        companies = len({j[1] for j in jobs})
-        rows = []
-        for skill, idx in wanted.items():
-            n = len({jobs[i][1] for i in idx})
-            rows.append((skill, len(idx), n, (len(idx) / len(jobs) + n / companies) / 2, sorted(idx)))
-        rows.sort(key=lambda x: (-x[3], -x[1], x[0]))
         con.executemany("INSERT INTO rankings VALUES (?,?,?,?,?,?,?)",
                         [(today, key, i, x[0], x[1], x[2], round(x[3], 4)) for i, x in enumerate(rows, 1)])
         con.execute("INSERT OR REPLACE INTO ranking_runs VALUES (?,?,?)", (today, key, SKILLS_VERSION))
         find_skill_news(con, key, today)
-        news = con.execute("SELECT day, skill, kind, rank, was, jobs FROM skill_news WHERE profile=? AND day>? "
-                           "ORDER BY day DESC, rank", (key, f"{datetime.now() - timedelta(days=SKILL_NEWS_DAYS):%Y-%m-%d}")
-                           ).fetchall()
-        # Compare with a week ago, or the oldest ranking if there isn't one from then.
-        week = f"{datetime.now() - timedelta(days=7):%Y-%m-%d}"
-        days = [d for (d,) in con.execute("SELECT DISTINCT day FROM rankings WHERE profile=? AND day < ? "
-                                          "ORDER BY day", (key, today))]
-        before = max([d for d in days if d <= week], default=days[0] if days else None)
-        old = dict(con.execute("SELECT skill, rank FROM rankings WHERE profile=? AND day=?", (key, before)))
+        data, news = _skills_report(con, key, jobs, rows)
     con.close()
     if not jobs:
         return False
-    category = {name: cat for name, cat, _ in SKILL_RES}
-    write_skills_html({
-        "jobs": [{"t": j[2], "c": j[1], "l": j[3], "u": j[4], "p": j[5]} for j in jobs],
-        "skills": [{"n": x[0], "g": category.get(x[0], ""), "j": x[4], "r": i, "o": old.get(x[0])}
-                   for i, x in enumerate(rows, 1)],
-        "before": f"{datetime.strptime(before, '%Y-%m-%d'):%d %b}" if before else None}, profile, news)
+    write_skills_html(data, profile, news)
     return True
 
 
@@ -1908,7 +1963,7 @@ def print_block(b, show_empty):
 
 def open_file(path):
     try:
-        webbrowser.open(pathlib.Path(path).resolve().as_uri())
+        webbrowser.open(path if path.startswith("http") else pathlib.Path(path).resolve().as_uri())
     except Exception:
         pass
 
@@ -1927,7 +1982,8 @@ def run_checks(companies, profile, days, state, progress=True, collect=None):
         try:
             label, jobs, _ = check_company(c, profile, days, state, collect=collect)
             save_skill_jobs(c["name"], collect, profile)
-            b.update(jobs=jobs, label=label)
+            b.update(jobs=jobs, label=label,
+                     people=people_links(c["name"], profile, *[j["location"] for j in jobs]))
             if progress:
                 print(f" {len(jobs)} matching job(s)")
         except (FetchError, ValueError) as e:
@@ -2036,7 +2092,7 @@ def cmd_run(args, cfg):
             skipped[group] = skipped.get(group, 0) + 1
             continue
         try:
-            _, new, first = check_company(c, profile, ALERT_MAX_AGE_DAYS, state, True, collect)
+            label, new, first = check_company(c, profile, ALERT_MAX_AGE_DAYS, state, True, collect)
             fetched = True
             save_skill_jobs(c["name"], collect, profile)
         except (FetchError, ValueError) as e:
@@ -2047,12 +2103,14 @@ def cmd_run(args, cfg):
             continue
         log(f"{c['name']}: {len(new)} new matching job(s)")
         if new:
-            people = people_links(c["name"], profile)
+            people = people_links(c["name"], profile, *[j["location"] for j in new])
             when = datetime.now().strftime("%d %b, %I:%M %p")
             for j in new:
                 log(f"  NEW {j['title']} | {j['location']} | {j['url']}")
-                state["alerts"].append({"company": c["name"], "when": when, "job": j, "people": people})
+                state["alerts"].append({"company": c["name"], "when": when, "at": int(time.time()),
+                                        "source": label, "job": j, "people": people})
             write_alerts_html(state, profile, stale_companies(cfg["companies"], state))
+            sync_tracker(cfg, state)
             send_alerts(cfg, c["name"], new, people)
             queue_resumes(cfg, c["name"], new)
             found += len(new)
@@ -2092,6 +2150,59 @@ def top_skills(cfg, limit=30):
                        "ORDER BY rank LIMIT ?", (key, key, limit)).fetchall()
     con.close()
     return [skill for (skill,) in rows]
+
+
+def _alert_time(alert):
+    """When an alert was sent. Older ones only say "12 Dec, 02:56 PM"."""
+    if alert.get("at"):
+        return alert["at"]
+    now = datetime.now()
+    for year in (now.year, now.year - 1):
+        try:
+            t = datetime.strptime(f"{alert['when']} {year}", "%d %b, %I:%M %p %Y")
+        except (KeyError, ValueError):
+            continue
+        if t <= now + timedelta(days=1):
+            return int(t.timestamp())
+    return int(time.time())
+
+
+def sync_tracker(cfg, state):
+    """Copies alerts the dashboard doesn't have yet into tracker.db. Like resumes, a problem
+    here is logged and never stops the job alerts."""
+    try:
+        known, jobs, source = tracker.known_jobs(), [], {}
+        for c in cfg["companies"]:
+            for url in company_urls(c)[:1]:
+                source[c["name"]] = url
+        for a in state["alerts"]:
+            j = a.get("job") or {}
+            if not j.get("url") or known.get(job_key(j["url"])):
+                continue
+            label = a.get("source")
+            for url in (j["url"], source.get(a["company"])):
+                if not label and url:
+                    try:
+                        label = detect_source(url)["label"]
+                    except ValueError:
+                        pass
+            at = _alert_time(a)
+            jobs.append({"company": a["company"], "title": j.get("title"), "location": j.get("location"), "url": j["url"],
+                         "source": label, "min_years": j.get("min_years"), "found": at, "people": a.get("people"),
+                         "posted": int(at - j["age_h"] * 3600) if j.get("age_h") is not None else None,
+                         "description": j.get("desc") or _saved_description(j["url"])})
+        if jobs:
+            tracker.record_jobs(jobs)
+        tracker.backup()
+    except Exception as e:
+        log(f"(tracker: {type(e).__name__}: {e})")
+
+
+def _saved_description(url):
+    con = skills_db()
+    row = con.execute("SELECT description FROM jobs WHERE url=? AND description<>''", (url,)).fetchone()
+    con.close()
+    return row[0] if row else ""
 
 
 def queue_resumes(cfg, company, jobs):
@@ -2139,11 +2250,7 @@ def make_resumes(cfg, state):
 # every address holds a random key, so other websites can't use it.
 # --------------------------------------------------------------------------- #
 HELPER_PATH = os.path.join(DATA_DIR, "helper.json")
-WORKING, WORK_LOCK, PAGE_LOCK = set(), threading.Lock(), threading.Lock()
-
-
-def job_key(url):
-    return hashlib.sha256(url.encode()).hexdigest()[:20]
+WORKING, WORK_LOCK, PAGE_LOCK, CHANGE_LOCK = set(), threading.Lock(), threading.Lock(), threading.Lock()
 
 
 def helper_info():
@@ -2189,22 +2296,28 @@ def find_alert(key):
         if job_key(a["job"]["url"]) == key:
             job = dict(a["job"])
             if not job.get("desc"):   # alerts from before descriptions were saved
-                con = skills_db()
-                row = con.execute("SELECT description FROM jobs WHERE url=? AND description<>''", (job["url"],)).fetchone()
-                con.close()
-                job["desc"] = row[0] if row else ""
+                job["desc"] = _saved_description(job["url"])
             return a["company"], job
-    return None, None
+    try:   # state.json only keeps the newest alerts; the tracker keeps them all
+        j = tracker.get_job(key)
+        return j["company"], {"id": j["id"], "title": j["title"], "location": j["location"], "url": j["url"], "desc": j["description"]}
+    except (tracker.Problem, sqlite3.Error):
+        return None, None
 
 
-def start_resume(company, job):
-    """Starts writing, unless it's already done or under way: clicking twice must not pay twice."""
+def start_resume(company, job, replace=None):
+    """Starts writing, unless it's already done or under way: clicking twice must not pay twice.
+    replace: when the resume to write again was made, so an old page can't replace a newer one."""
     url = job["url"]
     with WORK_LOCK:
         r = resume.by_url().get(url)
-        if url in WORKING or (r and r["status"] == "ready" and r["pdf"] and os.path.exists(r["pdf"])) or not job.get("desc"):
+        ready = r and r["status"] == "ready" and r["pdf"] and os.path.exists(r["pdf"])
+        if url in WORKING or (ready and str(r["made"]) != str(replace)) or not job.get("desc"):
             return
-        resume.queue(company, [job], again=True)
+        if ready:
+            resume.rewrite(url)
+        else:
+            resume.queue(company, [job], again=True)
         settings = resume_settings(load_config())
         if resume.made_today() + len(WORKING) >= settings["max_per_day"]:
             resume.give_up(f"you've reached today's limit of {settings['max_per_day']} resumes", url)
@@ -2231,11 +2344,23 @@ def _write_resume(company, job):
             log(f"Resume ready: {r['title']} at {r['company']} (${r['cost']:.3f}) {r['pdf']}")
             send_notice(cfg, f"Resume ready: {r['company']}", f"{r['title']}. Check it, then apply.",
                         "Open alerts.html for the resume and apply link.", url)
-        with PAGE_LOCK:
-            cfg, state = load_config(), load_state()
-            write_alerts_html(state, cfg["profile"], stale_companies(cfg["companies"], state))
+        _redraw_alerts()
     except Exception as e:
         log(f"(resumes: {type(e).__name__}: {e})")
+
+
+def delete_resume(url):
+    with WORK_LOCK:
+        if url in WORKING:
+            raise resume.ResumeError("this resume is being written. Wait until it's done")
+        resume.delete(url)
+    _redraw_alerts()
+
+
+def _redraw_alerts():
+    with PAGE_LOCK:
+        cfg, state = load_config(), load_state()
+        write_alerts_html(state, cfg["profile"], stale_companies(cfg["companies"], state))
 
 
 def _progress_page(key, company, job):
@@ -2266,6 +2391,174 @@ def _progress_page(key, company, job):
             f"</main></body></html>")
 
 
+# --------------------------------------------------------------------------- #
+# The dashboard: pages in dashboard/, data from tracker.py, served by the helper.
+# --------------------------------------------------------------------------- #
+MATCHES = {"stamp": None, "mine": None, "jobs": {}}   # job id -> [skills the student has, skills they don't]
+
+
+def _resumes_on(cfg):
+    return bool(resume_settings(cfg)["enabled"] and os.path.exists(resume.DB_PATH)
+                and not resume.missing_sections(resume.load_answers()))
+
+
+def _my_skills():
+    """Skills in the student's saved background, or None if there isn't one. Forgets old matches when it changes."""
+    stamp = os.path.getmtime(resume.DB_PATH) if os.path.exists(resume.DB_PATH) else None
+    if stamp != MATCHES["stamp"]:
+        answers = {k: v for k, v in resume.load_answers().items() if k not in ("contact", "preferences")} if stamp else {}
+        MATCHES.update(stamp=stamp, jobs={}, mine=set(find_skills(json.dumps(answers, ensure_ascii=False))) if answers else None)
+    return MATCHES["mine"]
+
+
+def skills_data():
+    """The dashboard's Skills page. Each skill says if the student has it: True, False, or None when that isn't compared."""
+    con = skills_db()
+    try:
+        key = profile_key(load_config().get("profile") or {})
+        data, news = _skills_report(con, key, *_count_skills(con, key))
+    finally:
+        con.close()
+    mine, ids = _my_skills(), {j["url"]: j["id"] for j in tracker.snapshot()["jobs"]}
+    for j in data["jobs"]:
+        j["id"] = ids.get(j["u"])
+    for x in data["skills"]:
+        x["have"] = None if mine is None or x["n"] in SOFT_SKILLS else x["n"] in mine
+    data.update(days=SKILL_DAYS, top=SKILL_TOP, background=mine is not None,
+                news=[dict(zip(("day", "skill", "kind", "rank", "was", "jobs"), n)) for n in news])
+    return data
+
+
+def _skill_matches(ids):
+    """Which of the skills each job names are in the student's saved background. {} if there isn't one."""
+    if not _my_skills():
+        return {}
+    for i in ids:
+        if i not in MATCHES["jobs"]:
+            names = [n for n in find_skills(tracker.get_job(i)["description"]) if n not in SOFT_SKILLS]
+            MATCHES["jobs"][i] = [[n for n in names if n in MATCHES["mine"]], [n for n in names if n not in MATCHES["mine"]]]
+    return MATCHES["jobs"]
+
+
+def dashboard_data():
+    cfg, state = load_config(), load_state()
+    data, made = tracker.snapshot(), resume.by_url()
+    matches = _skill_matches([j["id"] for j in data["jobs"] if j["has_description"]])
+    for j in data["jobs"]:
+        j["match"] = matches.get(j["id"])
+        r = made.get(j["url"])
+        if j["url"] in WORKING:
+            j["resume"] = {"status": "working"}
+        elif r and r["status"] == "ready" and r["pdf"] and os.path.exists(r["pdf"]):
+            j["resume"] = {"status": "ready", "name": os.path.basename(r["pdf"]), "docx": bool(r["docx"] and os.path.exists(r["docx"])),
+                           "made": r["made"], "error": r["error"] or "", "notes": r["notes"]}
+        elif r and r["status"] == "failed":
+            j["resume"] = {"status": "failed", "error": r["error"] or "It could not be written"}
+    stale = {c["name"] for c in stale_companies(cfg["companies"], state)}
+    companies = []
+    for c in cfg["companies"]:
+        urls = company_urls(c)
+        try:
+            label = detect_source(urls[0])["label"] if urls else ""
+        except ValueError:
+            label = ""
+        companies.append({"name": c["name"], "source": label, "url": c.get("careers") or (urls[0] if urls else ""),
+                          "state": "stale" if c["name"] in stale else "ok" if label else "links"})
+    p = cfg.get("profile") or {}
+    data.update(companies=companies, resumes_on=_resumes_on(cfg), last_check=state.get("last_fetch"),
+                check_minutes=cfg.get("check_every_minutes", 30), folder=DATA_DIR,
+                profile={"roles": ", ".join(p.get("roles") or []), "level": p.get("level") or "any",
+                         "locations": ", ".join(p.get("locations") or []) or "anywhere", "college": p.get("college") or "",
+                         "desktop": bool((cfg.get("notify") or {}).get("desktop", True))},
+                levels=[[k, LEVELS[k]["label"]] for k in LEVEL_ORDER])
+    return data
+
+
+def set_profile(p):
+    cfg = load_config()
+    old = cfg.get("profile") or {}
+    roles, level = tracker._text(p.get("roles"), 2000), parse_level(tracker._text(p.get("level")))
+    if not roles.strip(" ,"):
+        raise tracker.Problem("Add at least one role or keyword.")
+    if not level:
+        raise tracker.Problem("Choose your experience.")
+    new = dict(old, level=level, locations=parse_locations(tracker._text(p.get("locations"), 1000)),
+               college=tracker._text(p.get("college")))
+    if roles != ", ".join(old.get("roles") or []):
+        new["roles"], new["role_label"] = parse_roles(roles)
+    cfg["profile"] = new
+    cfg.setdefault("notify", {})["desktop"] = bool(p.get("desktop"))
+    save_json(CONFIG_PATH, cfg)
+
+
+def add_company(p):
+    name, link = tracker._required("company")(p.get("name")), tracker._link(p.get("url"))
+    cfg = load_config()
+    if any(norm_name(c["name"]) == norm_name(name) for c in cfg["companies"]):
+        raise tracker.Problem(f"You're already watching {name}.", 409)
+    if link:
+        try:
+            detect_source(link)
+        except ValueError as e:
+            raise tracker.Problem(str(e)) from None
+        company = {"name": name, "url": link}
+    else:
+        company = resolve_company(name, load_directory(), ask_user=False)
+        if not company:
+            raise tracker.Problem(f"{name} isn't built in. Paste a link to any job on its careers site.", needs_link=True)
+        if any(norm_name(c["name"]) == norm_name(company["name"]) for c in cfg["companies"]):
+            raise tracker.Problem(f"You're already watching {company['name']}.", 409)
+    cfg["companies"].append(company)
+    save_json(CONFIG_PATH, cfg)
+    return {"name": company["name"], "readable": bool(company_urls(company))}
+
+
+def remove_company(p):
+    cfg = load_config()
+    keep = [c for c in cfg["companies"] if c["name"] != p.get("name")]
+    if len(keep) == len(cfg["companies"]):
+        raise tracker.Problem("You're not watching that company.", 404)
+    cfg["companies"] = keep
+    save_json(CONFIG_PATH, cfg)
+
+
+def make_resume(p):
+    company, job = find_alert(tracker._text(p.get("job")))
+    if not job:
+        raise tracker.Problem("This job isn't here any more. Refresh the page.", 404)
+    if not _resumes_on(load_config()):
+        raise tracker.Problem("Add your background first: python3 job_alert.py resume setup")
+    if not job.get("desc"):
+        raise tracker.Problem("This job's description wasn't saved, so a resume can't be matched to it.")
+    start_resume(company, job, p.get("replace"))
+
+
+def change_resume(change):
+    def run(p):
+        _, job = find_alert(tracker._text(p.get("job")))
+        if not job:
+            raise tracker.Problem("This job isn't here any more. Refresh the page.", 404)
+        try:
+            change(job["url"])
+        except resume.ResumeError as e:
+            raise tracker.Problem(f"{str(e)[:1].upper()}{str(e)[1:]}.")
+    return run
+
+
+def restore_resume(url):
+    resume.restore(url)
+    _redraw_alerts()
+
+
+DASHBOARD_ACTIONS = dict(tracker.ACTIONS, set_profile=set_profile, add_company=add_company,
+                         remove_company=remove_company, make_resume=make_resume,
+                         delete_resume=change_resume(delete_resume), restore_resume=change_resume(restore_resume))
+DASHBOARD_FILES = {"": ("index.html", "text/html; charset=utf-8"), "app.css": ("app.css", "text/css; charset=utf-8"),
+                   **{js: (js, "text/javascript; charset=utf-8") for js in ("app.js", "pages.js", "ui.js")}}
+DASHBOARD_CSP = ("default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src data:; "
+                 "connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
+
+
 def _helper_handler(info):
     from http.server import BaseHTTPRequestHandler
 
@@ -2285,31 +2578,102 @@ def _helper_handler(info):
             self.end_headers()
             self.wfile.write(body)
 
+        def send_json(self, code, data):
+            self.reply(code, json.dumps(data, ensure_ascii=False).encode(), "application/json; charset=utf-8")
+
         def target(self):
-            """(what, name) if the request is one of ours, else replies 404."""
-            parts = self.path.strip("/").split("/")
+            """The address after the key, in parts, if the request is one of ours. Else replies 404."""
+            parts = self.path.split("?")[0].split("/")[1:]
             own = f"127.0.0.1:{info['port']}"
             # The Host check stops a website that points its own name at this computer.
             if (self.headers.get("Host") == own and self.headers.get("Origin", "null") in ("null", f"http://{own}")
-                    and len(parts) == 3 and secrets.compare_digest(parts[0].encode(), info["key"].encode())):
-                return parts[1], parts[2]
+                    and 2 <= len(parts) <= 4 and secrets.compare_digest(parts[0].encode(), info["key"].encode())):
+                return parts[1:]
             self.reply(404, b"Not found")
-            return None, None
+            return None
 
         def do_POST(self):
-            what, name = self.target()
-            if what is None:
+            parts = self.target()
+            if parts is None:
                 return
+            what, name, extra = (parts + ["", ""])[:3]
+            if len(parts) < 2 or (extra and (what != "job" or not re.fullmatch(r"delete|again-\d+", extra))):
+                return self.reply(404, b"Not found")
+            if what == "api":
+                return self.act(name)
             company, job = find_alert(name) if what == "job" else (None, None)
             if not job:
                 return self.reply(404, b"This job is no longer in your alerts.")
-            start_resume(company, job)
+            if extra == "delete":
+                try:
+                    delete_resume(job["url"])
+                except (resume.ResumeError, OSError) as e:
+                    log(f"(resumes: {e})")
+            else:
+                start_resume(company, job, extra[6:] or None)
             self.reply(303, Location=f"/{info['key']}/job/{name}")
 
+        def act(self, name):
+            """A change from the dashboard. Replies with the result and the fresh data."""
+            # Another website can't send JSON here without asking first, and we never say yes.
+            if self.headers.get("Origin") != f"http://127.0.0.1:{info['port']}" or \
+                    not (self.headers.get("Content-Type") or "").startswith("application/json"):
+                return self.send_json(403, {"error": "Not allowed."})
+            try:
+                size = int(self.headers.get("Content-Length") or 0)
+                if not 0 < size <= 200000:
+                    raise tracker.Problem("That's too much text to save.", 413)
+                payload = json.loads(self.rfile.read(size))
+                if name not in DASHBOARD_ACTIONS or not isinstance(payload, dict):
+                    raise tracker.Problem("Not found.", 404)
+                with CHANGE_LOCK:
+                    result = DASHBOARD_ACTIONS[name](payload)
+                self.send_json(200, {"result": result or {}, "data": dashboard_data()})
+            except tracker.Problem as e:
+                self.send_json(e.code, dict(e.extra, error=str(e)))
+            except (ValueError, UnicodeDecodeError):
+                self.send_json(400, {"error": "That couldn't be read."})
+            except Exception as e:
+                log(f"(dashboard: {name}: {type(e).__name__}: {e})")
+                self.send_json(500, {"error": "That couldn't be saved. Details are in log.txt."})
+
+        def read_api(self, parts):
+            try:
+                if parts == ["skills"]:
+                    self.send_json(200, skills_data())
+                elif parts == ["data"]:
+                    self.send_json(200, dashboard_data())
+                elif parts == ["applications.csv"]:
+                    self.reply(200, tracker.export_csv().encode(), "text/csv; charset=utf-8",
+                               Content_Disposition=f'attachment; filename="applications-{_today()}.csv"')
+                elif len(parts) == 2 and parts[0] in ("job", "app"):
+                    x = (tracker.get_job if parts[0] == "job" else tracker.get_app)(parts[1])
+                    x["people"] = people_links(x["company"], load_config().get("profile") or {}, x["location"])
+                    self.send_json(200, x)
+                else:
+                    self.send_json(404, {"error": "Not found."})
+            except tracker.Problem as e:
+                self.send_json(e.code, {"error": str(e)})
+            except Exception as e:
+                log(f"(dashboard: {type(e).__name__}: {e})")
+                self.send_json(500, {"error": "Your data couldn't be read. Details are in log.txt."})
+
         def do_GET(self):
-            what, name = self.target()
-            if what is None:
+            parts = self.target()
+            if parts is None:
                 return
+            if parts[0] == "api":
+                return self.read_api(parts[1:])
+            if len(parts) == 1 and parts[0] in DASHBOARD_FILES:
+                name, kind = DASHBOARD_FILES[parts[0]]
+                try:
+                    with open(os.path.join(DASHBOARD_DIR, name), "rb") as f:
+                        return self.reply(200, f.read(), kind, Content_Security_Policy=DASHBOARD_CSP)
+                except OSError:
+                    return self.reply(404, b"The dashboard's files are missing. Run install again.")
+            if len(parts) != 2:
+                return self.reply(404, b"Not found")
+            what, name = parts
             key, ext = os.path.splitext(name)
             company, job = find_alert(key)
             if not job:
@@ -2333,9 +2697,10 @@ def cmd_serve(args, cfg):
     """The helper. Started by the background setup, not by hand."""
     from http.server import ThreadingHTTPServer
     info = helper_info()
-    files = [os.path.abspath(__file__), os.path.abspath(resume.__file__)]
+    files = [os.path.abspath(__file__), os.path.abspath(resume.__file__), os.path.abspath(tracker.__file__)]
     version = lambda: [os.path.getmtime(f) for f in files]
     started = version()
+    resume.recover()
 
     class Server(ThreadingHTTPServer):
         daemon_threads = True
@@ -2348,12 +2713,24 @@ def cmd_serve(args, cfg):
     try:
         server = Server(("127.0.0.1", info["port"]), _helper_handler(info))
     except OSError as e:
-        log(f"(resume button: {e})")
+        log(f"(dashboard: {e})")
         return
     if not resume_settings(cfg)["auto"] and os.path.exists(resume.DB_PATH):
         # Left over from a restart. The student can click again; don't spend money unasked.
         resume.give_up("it was interrupted")
+    sync_tracker(cfg, load_state())
     server.serve_forever(poll_interval=5)
+
+
+def cmd_dashboard(args, cfg):
+    url = helper_url("")
+    if helper_running():
+        open_file(url)
+        print(f"Your dashboard: {url}\nIt only works on this computer. Don't share this link.")
+        return
+    print(f"Your dashboard: {url}\nKeep this window open while you use it. To have it always ready, run install.\nPress Ctrl+C to stop.")
+    threading.Timer(1, open_file, [url]).start()
+    cmd_serve(args, cfg)
 
 
 def _ask_list(prompt):
@@ -2369,7 +2746,8 @@ def _ask_list(prompt):
 def _ask_work(what):
     return {"name": ask(f"   {what} name"), "about": ask("   What is it, in one sentence"),
             "tech": [t.strip() for t in ask("   Technologies you used, comma separated").split(",") if t.strip()],
-            "facts": _ask_list("What did you do, and what was the result? Use real numbers.")}
+            "facts": _ask_list("What did you do yourself, how, and what was the result? Use real numbers."),
+            "metrics": _ask_list("Numbers about the whole product, not your own work, e.g. 5,000 users (optional).")}
 
 
 def resume_questions(only=None):
@@ -2465,6 +2843,9 @@ def cmd_resume(args, cfg):
         print(f"  {s:12} {'saved' if answers.get(s) else 'MISSING' if s in resume.REQUIRED else 'none (optional)'}")
     for gap in [m for m in resume.missing_sections(answers) if m not in resume.REQUIRED]:
         print(f"  {'':12} MISSING: {gap}")
+    weak = resume.unproven_skills(answers, find_skills) if not resume.missing_sections(answers) else []
+    if weak:
+        print(f"  {'':12} Left off resumes, as no job or project mentions them: {', '.join(weak)}")
     print(f"  {'API key':12} {'found' if resume.api_key() else 'MISSING: put OPENROUTER_API_KEY=... in the .env file'}")
     print(f"  {'model':12} {resume_settings(cfg)['model']}\n  {'saved in':12} {resume.OUT_DIR}")
 
@@ -2715,12 +3096,29 @@ HELPER_PLIST = os.path.expanduser("~/Library/LaunchAgents/com.jobalert.helper.pl
 TASK = "JobAlert"
 
 
+def wait_for_resumes(cfg, limit=420):
+    """Installing restarts the helper, which would cut off a resume that's already being paid for."""
+    def writing():
+        return os.path.exists(resume.DB_PATH) and any(r["status"] == "waiting" for r in resume.by_url().values())
+
+    # With "auto" on, waiting ones can be there for days, and the checks write them.
+    if resume_settings(cfg)["auto"] or not (helper_running() and writing()):
+        return
+    print("   A resume is being written. Waiting for it to finish (a minute or two)...")
+    end = time.time() + limit
+    while time.time() < end and helper_running() and writing():
+        time.sleep(2)
+
+
 def cmd_install(args, cfg):
+    wait_for_resumes(cfg)
     app = os.path.join(DATA_DIR, "app")
     os.makedirs(app, exist_ok=True)
     script = os.path.join(app, "job_alert.py")
     if os.path.abspath(__file__) != script:
-        shutil.copy2(os.path.join(HERE, "resume.py"), os.path.join(app, "resume.py"))   # first: the script needs it
+        for name in ("resume.py", "tracker.py"):   # first: the script needs them
+            shutil.copy2(os.path.join(HERE, name), os.path.join(app, name))
+        shutil.copytree(DASHBOARD_DIR, os.path.join(app, "dashboard"), dirs_exist_ok=True)
         shutil.copy2(os.path.abspath(__file__), script)
         resume.sync_env()
         if os.path.exists(os.path.join(HERE, "companies.json")):
@@ -2774,6 +3172,7 @@ def cmd_install(args, cfg):
             write_alerts_html(state, cfg["profile"], stale_companies(cfg.get("companies") or [], state))
         print(f"   Done. Your computer will check every {mins} minutes while it's on, "
               f"and pop up an alert for new jobs.")
+        print("   Open your dashboard with:  python3 job_alert.py dashboard")
         print(f"   Every alert is also saved in {ALERTS_HTML}")
     else:
         print(f"   Couldn't set up background checks ({(r.stderr or '').strip()}).")
@@ -2844,7 +3243,7 @@ def main():
     a.add_argument("--url", help="a job link from the company's careers site (for one company)")
     sub.add_parser("find", help="look a company up without changing anything").add_argument("company", nargs="+")
     sub.add_parser("remove").add_argument("company", nargs="+")
-    for name in ("companies", "install", "uninstall", "run", "watch", "serve", "test-notify"):
+    for name in ("companies", "install", "uninstall", "run", "watch", "serve", "dashboard", "test-notify"):
         sub.add_parser(name)
     args = parser.parse_args()
     cfg = load_config()
@@ -2861,7 +3260,7 @@ def main():
         args.days, args.no_open = 1, False
     commands = {"search": cmd_search, "today": cmd_today, "add": cmd_add, "find": cmd_find, "remove": cmd_remove,
                 "companies": cmd_companies, "skills": cmd_skills, "resume": cmd_resume, "setup": cmd_setup, "install": cmd_install,
-                "uninstall": cmd_uninstall, "run": cmd_run, "watch": cmd_watch, "serve": cmd_serve,
+                "uninstall": cmd_uninstall, "run": cmd_run, "watch": cmd_watch, "serve": cmd_serve, "dashboard": cmd_dashboard,
                 "test-notify": cmd_test_notify}
     try:
         commands[cmd](args, cfg)
