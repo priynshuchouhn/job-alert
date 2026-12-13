@@ -53,6 +53,34 @@ const jobRow = j => html`<li>${initials(j.company)}<div class="tx"><button class
 const EVENT_MARK = { interview: 'Interview', followup: 'Applied', followup_done: 'Applied' };
 const eventMark = e => mark(e.status || EVENT_MARK[e.kind] || 'Saved');
 
+/** One opening: opens the saved alert if there is one, otherwise the company's page. */
+const opening = (m, j) => html`<li>${j.id && m.job(j.id) ? html`<button class="linkish" data-job="${j.id}">${j.t}</button>` : html`<a href="${web(j.u)}" target="_blank" rel="noopener noreferrer">${j.t}${icon('out', 12)}</a>`}<p>${j.c}${j.l && `, ${j.l}`}, posted ${low(j.p)}</p></li>`;
+
+/** Companies by how many openings matched the student's search, most first. Equal numbers share a place. */
+export function rankCompanies(m, x) {
+  const since = Date.now() / 1000 - x.days * 86400, week = Date.now() / 1000 - 7 * 86400, all = new Map(x.jobs.map(j => [j.u, j]));
+  // An alert whose description couldn't be read isn't among the jobs counted for skills.
+  for (const j of m.jobs) { const p = j.posted || j.found; if (p >= since && !all.has(j.url)) all.set(j.url, { id: j.id, t: j.title, c: j.company, l: j.location, u: j.url, p }); }
+  const by = new Map();
+  for (const j of all.values()) by.set(j.c, [...(by.get(j.c) || []), j]);
+  const rows = [...by].map(([name, jobs]) => ({ name, jobs: jobs.sort((a, b) => b.p - a.p), fresh: jobs.filter(j => j.p >= week).length, sent: m.apps.filter(a => a.applied && a.company.toLowerCase() === name.toLowerCase()).length }))
+    .sort((a, b) => b.jobs.length - a.jobs.length || b.fresh - a.fresh || a.name.localeCompare(b.name));
+  rows.forEach((r, i) => { r.rank = i && rows[i - 1].jobs.length === r.jobs.length ? rows[i - 1].rank : i + 1; });
+  return { rows, total: all.size };
+}
+const TOP = 10;
+function openings(m, S) {
+  const x = S.skills, card = body => html`<section class="card group"><header><h2>Companies by openings</h2></header>${body}</section>`;
+  if (!x) return card(html`<p class="mute st pad"><span class="spin"></span>Counting openings</p>`);
+  if (x.error) return card(empty('The openings couldn\'t be counted', x.error, html`<button class="btn" data-do="reload-skills">Try again</button>`));
+  const { rows, total } = rankCompanies(m, x), most = rows[0]?.jobs.length, unread = m.companies.filter(c => c.state !== 'ok').length;
+  if (!rows.length) return card(empty('No openings to rank yet', 'Jobs that match your search are counted here as the checks find them.'));
+  return html`<section class="card group"><header><div><h2>Companies by openings</h2><p class="hint">${plural(total, 'job')} matching your search at ${plural(rows.length, 'company', 'companies')}, posted in the last ${x.days} days</p></div>${rows.length > TOP && html`<button class="btn bare" data-do="toggle-firms">${S.firms ? 'Show less' : `Show all ${rows.length}`}</button>`}</header>
+    <table class="sk firms"><thead><tr><th class="num">#</th><th>Company</th><th>Openings</th><th>This week</th><th class="hide-s">Newest</th><th class="hide-s">You applied</th></tr></thead><tbody>${(S.firms ? rows : rows.slice(0, TOP)).map(r => { const open = S.firm === r.name; return html`<tr data-firm="${r.name}"><td class="num mute">${r.rank}</td><td><button class="linkish" data-firm="${r.name}" aria-expanded="${open}">${r.name}</button></td><td><div class="share"><span class="track"><i style="width:${r.jobs.length / most * 100}%"></i></span><span class="num">${r.jobs.length}</span></div></td><td class="num">${r.fresh || html`<span class="mute">0</span>`}</td><td class="mute hide-s">${day(r.jobs[0].p)}</td><td class="num hide-s">${r.sent || html`<span class="mute">0</span>`}</td></tr>
+      ${open && html`<tr class="plain jobs"><td colspan="6"><ul>${r.jobs.map(j => opening(m, j))}</ul></td></tr>`}`; })}</tbody></table>
+    <p class="hint pad">Some of these may have closed since.${unread > 0 && ` ${unread} of the ${m.companies.length} companies you watch can't be checked automatically right now, so their openings aren't all counted.`}</p></section>`;
+}
+
 export const pages = {
   overview(m, S) {
     const list = nextUp(m), late = list.filter(x => daysTo(x.at) < 0).length, today = list.filter(x => daysTo(x.at) === 0).length;
@@ -136,9 +164,9 @@ export const pages = {
       ${block('Overdue', late)}${block('Today', today)}${block('Coming up', later)}${block('Done', done.slice(0, 50))}</div>`;
   },
 
-  analytics(m) {
+  analytics(m, S) {
     const x = m.analytics;
-    if (!x.sent) return html`<div class="page"><div class="head"><div><h1>Analytics</h1></div></div><div class="card">${empty('Nothing to measure yet', `${plural(m.jobs.length, 'job')} found so far. Once you mark applications as applied, you'll see how they're doing here.`, html`<button class="btn" data-go="alerts">Look at job alerts</button>`)}</div></div>`;
+    if (!x.sent) return html`<div class="page"><div class="head"><div><h1>Analytics</h1></div></div><div class="card">${empty('Nothing to measure yet', `${plural(m.jobs.length, 'job')} found so far. Once you mark applications as applied, you'll see how they're doing here.`, html`<button class="btn" data-go="alerts">Look at job alerts</button>`)}</div><div style="margin-top:var(--s5)">${openings(m, S)}</div></div>`;
     const rate = (n, of, label, sub) => html`<div><small>${label}</small>${of >= ENOUGH ? html`<b class="num">${Math.round(n / of * 100)}%</b>` : html`<b class="thin">Too early to say</b>`}<small>${sub}${of < ENOUGH && `. Shown as a rate from ${ENOUGH}`}</small></div>`;
     const top = Math.max(1, ...x.weeks.map(w => w.sent));
     const bars = (rows, of = Math.max(1, ...rows.map(r => r[1]))) => html`<div class="hb">${rows.map(([label, n]) => html`<span title="${typeof label === 'string' ? label : ''}">${label}</span><span class="track">${n > 0 && html`<i style="width:${n / of * 100}%"></i>`}</span><span class="num">${n}</span>`)}</div>`;
@@ -146,6 +174,7 @@ export const pages = {
     return html`<div class="page"><div class="head"><div><h1>Analytics</h1><p>${plural(m.jobs.length, 'job')} discovered, ${m.apps.length} in your tracker, ${plural(x.sent, 'application')} sent.</p></div></div>
       <div class="card rates">${rate(x.replied, x.sent, 'Response rate', `${x.replied} of ${x.sent} replied`)}${rate(x.interviews, x.sent, 'Applied to interview', `${x.interviews} of ${x.sent}`)}${rate(x.offers, x.interviews, 'Interview to offer', `${x.offers} of ${x.interviews}`)}${rate(x.rejected, x.sent, 'Rejection rate', `${x.rejected} of ${x.sent}`)}
         <div><small>Time to hear back</small>${x.reply_count ? html`<b class="num">${plural(Math.round(x.reply_days), 'day')}</b><small>Middle value of ${plural(x.reply_count, 'reply', 'replies')}</small>` : html`<b class="thin">No replies yet</b><small>Counted from the day you applied</small>`}</div></div>
+      ${openings(m, S)}
       <div class="two-up"><section class="card wide"><header><h2>Applications sent each week</h2></header><div class="pad"><div class="bars">${x.weeks.map(w => html`<div title="Week of ${day(w.start)}: ${w.sent} sent"><span class="num">${w.sent || ''}</span><i style="height:${w.sent / top * 84}%"></i></div>`)}</div><div class="xl num">${x.weeks.map((w, i) => html`<span class="${i % 2 ? 'hide-s' : ''}">${day(w.start)}</span>`)}</div></div></section>
       <section class="card"><header><h2>How far applications got</h2></header><div class="pad">${bars([['Sent', x.sent], ['Replied', x.replied], ['Interview', x.interviews], ['Offer', x.offers]])}</div></section>
       <section class="card"><header><h2>Where they stand now</h2></header><div class="pad">${bars(LANES.slice(1).concat('Withdrawn').map(s => [status(s), m.by(s).length]))}</div></section>
@@ -178,14 +207,18 @@ export const pages = {
     rows = rows.filter(s => (!S.sg || s.g === S.sg) && s.n.toLowerCase().includes(S.sq.trim().toLowerCase()));
     const tabs = [['', 'All', () => true], ['have', 'You have', s => s.have === true], ['missing', 'Missing', s => s.have === false]], list = rows.filter(tabs.find(t => t[0] === S.sk)[2]);
     const top = x.skills.filter(s => s.have !== null).slice(0, 20), trend = x.before && !S.sco, cols = 5 + !!trend + x.background;
-    const moved = s => s.o === null ? 'New' : s.o > s.r ? `Up ${s.o - s.r}` : s.o < s.r ? `Down ${s.r - s.o}` : html`<span class="mute">Same</span>`;
+    const moved = s => {
+      if (s.o === null) return 'New';
+      const n = Math.abs(s.o - s.r), way = s.o > s.r ? 'up' : s.o < s.r ? 'down' : 'same', words = n ? `${way === 'up' ? 'Up' : 'Down'} ${plural(n, 'place')}` : 'No change';
+      return html`<span class="mv ${way}" title="${words}">${icon(way, 14)}${n > 0 && html`<span aria-hidden="true">${n}</span>`}<span class="sr">${words}</span></span>`;
+    };
     const big = companies(x.jobs.map((_, i) => i)).map(c => [c, x.jobs.filter(j => j.c === c).length]).sort((a, b) => b[1] - a[1]);
     const what = n => ({ first: 'is now number 1', top: `moved into the top ${x.top}, at number ${n.rank}`, new: `is new, at number ${n.rank}` })[n.kind];
     return html`<div class="page">${head(`What ${plural(x.jobs.length, 'matching job')} at ${plural(big.length, 'company', 'companies')} ask for, from the last ${x.days} days.${x.background && top.length ? ` You have ${top.filter(s => s.have).length} of the top ${top.length} technical skills.` : ''}`)}
       ${x.news.length > 0 && html`<section class="card group"><header><h2>New this week</h2>${x.news.length > 4 && html`<button class="btn bare" data-do="toggle-news">${S.news ? 'Show less' : `${x.news.length - 4} more`}</button>`}</header><ul class="feed">${(S.news ? x.news : x.news.slice(0, 4)).map(n => html`<li><span><b>${n.skill}</b> ${what(n)}${n.was ? ` (was ${n.was})` : ''}, <span class="mute">${plural(n.jobs, 'job')}</span></span><time>${day(n.day)}</time></li>`)}</ul></section>`}
       <div class="bar">${x.background && html`<div class="seg" role="group" aria-label="Show">${tabs.map(([k, label, f]) => html`<button data-sktab="${k}" aria-pressed="${S.sk === k}">${label}<span class="num">${rows.filter(f).length}</span></button>`)}</div>`}${search(S, 'sq', 'Search skills')}${filter(S, 'sg', 'Type', [...new Set(x.skills.map(s => s.g))].sort().map(g => [g, g]))}${filter(S, 'sco', 'Company', big.map(([c, n]) => [c, `${c} (${n})`]).sort((a, b) => a[0].localeCompare(b[0])))}</div>
       <div class="card">${list.length ? html`<table class="sk"><thead><tr><th class="num">#</th><th>Skill</th><th class="hide-s">Type</th><th>Jobs asking for it</th><th class="hide-s">Companies</th>${trend && html`<th class="hide-s">Since ${x.before}</th>`}${x.background && html`<th>You</th>`}</tr></thead><tbody>${list.map(s => { const open = S.skill === s.n, pct = Math.round(s.j.length / total * 100); return html`<tr data-skill="${s.n}"><td class="num mute">${s.r}</td><td><button class="linkish" data-skill="${s.n}" aria-expanded="${open}">${s.n}</button></td><td class="mute hide-s">${s.g}</td><td><div class="share"><span class="track"><i style="width:${pct}%"></i></span><span class="num">${pct}% <span class="mute hide-s">${plural(s.j.length, 'job')}</span></span></div></td><td class="num hide-s">${companies(s.j).length}</td>${trend && html`<td class="num hide-s">${moved(s)}</td>`}${x.background && html`<td>${s.have === null ? '' : s.have ? html`<span class="st">${icon('ok', 13)}Have</span>` : html`<span class="mute">Missing</span>`}</td>`}</tr>
-        ${open && html`<tr class="plain jobs"><td colspan="${cols}"><ul>${s.j.map(i => x.jobs[i]).map(j => html`<li>${j.id && m.job(j.id) ? html`<button class="linkish" data-job="${j.id}">${j.t}</button>` : html`<a href="${web(j.u)}" target="_blank" rel="noopener noreferrer">${j.t}${icon('out', 12)}</a>`}<p>${j.c}${j.l && `, ${j.l}`}, posted ${low(j.p)}</p></li>`)}</ul></td></tr>`}`; })}</tbody></table>`
+        ${open && html`<tr class="plain jobs"><td colspan="${cols}"><ul>${s.j.map(i => opening(m, x.jobs[i]))}</ul></td></tr>`}`; })}</tbody></table>`
       : empty('No skills match', S.sk === 'missing' && !S.sq && !S.sg && !S.sco ? 'Your background covers every technical skill these jobs name.' : 'Clear the search or the filters.', html`<button class="btn" data-do="clear-skills">Show all skills</button>`)}</div>
       <p class="hint" style="margin-top:12px">${S.sco ? `Ranked by how many ${S.sco} jobs name each skill.` : html`Ranked by how many jobs and how many companies name each skill, counted equally.${big[0][1] / x.jobs.length > .4 && ` ${big[0][0]} posted ${big[0][1]} of these ${x.jobs.length} jobs, so it weighs heavily here.`}`} ${x.background ? 'Practices such as testing and code reviews aren\'t compared with your background. "Missing" means it isn\'t in the background you saved for resumes.' : 'Save your background with "python3 job_alert.py resume setup" to see which ones you have.'}</p></div>`;
   },

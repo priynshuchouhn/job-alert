@@ -35,7 +35,7 @@ const PATHS = {
   search: 'M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14M20 20l-4-4', menu: 'M4 7h16M4 12h16M4 17h16', x: 'M6 6l12 12M18 6 6 18',
   plus: 'M12 5v14M5 12h14', out: 'M8 16 17 7M9 7h8v8', save: 'M6 4h12v16l-6-4-6 4z', left: 'M15 5l-7 7 7 7', right: 'M9 5l7 7-7 7',
   hide: 'M4 4l16 16M9.5 5.4A10 10 0 0 1 12 5c5 0 8.5 4.5 9.500 7a14 14 0 0 1-2.600 3.800M6.500 7A14 14 0 0 0 2.500 12c1 2.500 4.500 7 9.500 7a9 9 0 0 0 4-1',
-  doc: 'M6 3h8l4 4v14H6zM14 3v4h4', ok: 'M5 12l5 5 9-10',
+  doc: 'M6 3h8l4 4v14H6zM14 3v4h4', ok: 'M5 12l5 5 9-10', up: 'M12 19V5M6 11l6-6 6 6', down: 'M12 5v14M6 13l6 6 6-6', same: 'M6 12h12',
   sun: 'M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8M12 2v2M12 20v2M2 12h2M20 12h2M5 5l1.400 1.400M17.600 17.600 19 19M19 5l-1.400 1.400M6.400 17.600 5 19',
 };
 export const icon = (n, size = 16) => new Safe(`<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${PATHS[n]}"/></svg>`);

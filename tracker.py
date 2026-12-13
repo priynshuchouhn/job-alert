@@ -65,6 +65,12 @@ CREATE TABLE IF NOT EXISTS contacts (
     added INTEGER NOT NULL, moved INTEGER NOT NULL);
 """
 
+# Companies typed in for a person, offered again later. This is not the list of companies being watched.
+SAVED_COMPANIES = """
+CREATE TABLE IF NOT EXISTS saved_companies (name TEXT PRIMARY KEY COLLATE NOCASE);
+INSERT OR IGNORE INTO saved_companies SELECT company FROM contacts;
+"""
+
 
 class Problem(Exception):
     """Something the student can fix. The message is shown to them."""
@@ -85,8 +91,8 @@ def db():
         con.row_factory = sqlite3.Row
         con.execute("PRAGMA foreign_keys=ON")
         version = con.execute("PRAGMA user_version").fetchone()[0]
-        if version < 2:
-            con.executescript(("" if version else SCHEMA) + CONTACTS + "PRAGMA user_version=2;")
+        if version < 3:
+            con.executescript(("" if version else SCHEMA) + CONTACTS + SAVED_COMPANIES + "PRAGMA user_version=3;")
         with con:
             yield con
     finally:
@@ -544,7 +550,8 @@ def save_person(p):
             if not values["name"]:
                 raise Problem("Add their name.")
         if "company" in values:   # written the way the job alerts write it, so they're found together
-            same = con.execute("SELECT company FROM jobs WHERE lower(company)=lower(?)", (values["company"],)).fetchone()
+            same = con.execute("SELECT company FROM jobs WHERE lower(company)=lower(?) UNION ALL "
+                               "SELECT name FROM saved_companies WHERE name=?", (values["company"],) * 2).fetchone()
             values["company"] = same["company"] if same else values["company"]
         if values.get("job_id"):
             _row(con, "jobs", values["job_id"], "job")
@@ -559,6 +566,7 @@ def save_person(p):
                             values.get("link", old["link"] if old else None))).fetchone()
         if twin:
             raise Problem(f"{twin['name']} is already on your list, at \"{twin['stage']}\".", 409)
+        con.execute("INSERT OR IGNORE INTO saved_companies VALUES (?)", (company,))
         if old:
             if values:
                 con.execute(f"UPDATE contacts SET {','.join(k + '=?' for k in values)} WHERE id=?", [*values.values(), old["id"]])
@@ -590,6 +598,15 @@ def move_person(p):
             _move_person(con, c, stage)
         return {"was": {"stage": c["stage"], "due": c["due"], "moved": c["moved"]},
                 "due": _row(con, "contacts", c["id"], "person")["due"]}
+
+
+def forget_company(p):
+    """Takes a company typed in earlier off the suggestions. One that's in use stays."""
+    name = _text(p.get("name"))
+    with db() as con:
+        if con.execute("SELECT 1 FROM contacts WHERE lower(company)=lower(?)", (name,)).fetchone():
+            raise Problem(f"Someone on your list is at {name}. Change their company first.", 409)
+        con.execute("DELETE FROM saved_companies WHERE name=?", (name,))
 
 
 def delete_person(p):
@@ -696,6 +713,7 @@ def snapshot():
             "followups": rows("SELECT * FROM followups ORDER BY due"),
             "contacts": rows("SELECT id, name, company, profile, role, city, job_id, stage, due, notes, added, moved FROM contacts "
                              "ORDER BY moved DESC, id DESC"),
+            "saved_companies": [r["name"] for r in con.execute("SELECT name FROM saved_companies")],
             "events": rows("SELECT id, app_id, at, kind, status, text FROM events WHERE kind NOT IN ('details','added') ORDER BY at DESC, id DESC LIMIT 12"),
             "analytics": analytics(con),
             "settings": {name: _setting(con, name) for name in SETTINGS},
@@ -730,4 +748,4 @@ def export_csv():
 # What the dashboard may do: POST /api/<name>
 ACTIONS = {f.__name__: f for f in (
     hide_job, note_job, save_job, add_app, edit_app, set_status, undo_status, delete_app, save_interview, delete_interview,
-    save_followup, finish_followup, delete_followup, save_person, move_person, delete_person, set_setting)}
+    save_followup, finish_followup, delete_followup, save_person, move_person, delete_person, forget_company, set_setting)}

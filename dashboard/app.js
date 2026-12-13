@@ -6,7 +6,7 @@ let m = null;                 // the data (see model in pages.js)
 let drawerApp = null;         // the application open in the side panel, in full
 let drawnDay = iso(new Date());
 const S = { page: 'overview', more: false, tab: 'New', q: '', company: '', place: '', years: '', source: '', age: '', sort: 'newest', job: null, jobRows: STEP,
-  view: 'table', aq: '', st: '', key: 'updated', dir: -1, appRows: STEP, cq: '', rq: '', rc: '', skills: null, skillsFor: null, sk: '', sq: '', sg: '', sco: '', skill: '', news: false, month: iso(new Date()).slice(0, 7), details: new Map() };
+  view: 'table', aq: '', st: '', key: 'updated', dir: -1, appRows: STEP, cq: '', rq: '', rc: '', skills: null, skillsFor: null, sk: '', sq: '', sg: '', sco: '', skill: '', news: false, firm: '', firms: false, month: iso(new Date()).slice(0, 7), details: new Map() };
 const drawer = $('#drawer'), modal = $('#modal'), main = $('#main'), narrow = matchMedia('(max-width:860px)'), dark = matchMedia('(prefers-color-scheme:dark)');
 
 // --------------------------------------------------------------- talking to the helper
@@ -62,7 +62,7 @@ function draw(top) {
   if (typing) { const e = document.getElementById(typing.id); if (e) { if (e.tagName !== 'SELECT' && e.type !== 'checkbox' && !e.dataset.search) e.value = typing.value; e.focus({ preventScroll: true }); if (typing.at !== null) e.setSelectionRange(typing.at, typing.at); } }
   else if (picked) $(`[data-pick="${picked}"]`)?.focus({ preventScroll: true });
   if (S.page === 'alerts' && S.job && !narrow.matches) details(S.job);
-  if (S.page === 'skills') loadSkills();
+  if (S.page === 'skills' || S.page === 'analytics') loadSkills();
 }
 /** The ranking, loaded when its page opens and again after each check. */
 async function loadSkills() {
@@ -71,7 +71,7 @@ async function loadSkills() {
   let data; try { data = await call('skills'); } catch (e) { data = { error: e.message }; }
   if (data.error && S.skills && !S.skills.error) return;   // an older ranking is better than none
   S.skills = data; if (S.sco && !data.jobs?.some(j => j.c === S.sco)) S.sco = '';
-  if (S.page === 'skills') draw();
+  if (S.page === 'skills' || S.page === 'analytics') draw();
 }
 /** The long parts of a job, loaded the first time it's opened. */
 async function details(id) {
@@ -134,8 +134,57 @@ function form({ title, fields, button = 'Save', danger, note, extra, wide, save 
     submit.disabled = false; submit.textContent = button;
   };
   if (extra) f.querySelector('[data-extra]').onclick = () => { modal.close(); extra[1](); };
+  fields.forEach(x => x.suggest && suggest(f, f.elements[x.name], x.suggest));
   if (!modal.open) modal.showModal();
   f.querySelector('input,select,textarea')?.focus();
+}
+/** Turns a text box into one that searches a list. What's typed is kept even if it isn't on the list.
+ *  from(): { names, removable: name => bool, remove: async name => {} } */
+function suggest(f, input, from) {
+  const list = document.createElement('div'), same = (a, b) => a.toLowerCase() === b.toLowerCase();
+  let typed = false, on = -1;
+  Object.assign(list, { id: `list-${input.name}`, className: 'sug', popover: 'manual' }); list.setAttribute('role', 'listbox'); list.setAttribute('aria-label', 'Companies');
+  f.append(list);
+  for (const [k, v] of Object.entries({ role: 'combobox', 'aria-autocomplete': 'list', 'aria-expanded': 'false', 'aria-controls': list.id })) input.setAttribute(k, v);
+  const opts = () => [...list.querySelectorAll('[role=option]')], isOpen = () => list.matches(':popover-open');
+  const mark = i => { const o = opts(); on = i === null || !o.length ? -1 : (i + o.length) % o.length; o.forEach((x, n) => x.setAttribute('aria-selected', n === on)); if (o[on]) { input.setAttribute('aria-activedescendant', o[on].id); o[on].scrollIntoView({ block: 'nearest' }); } else input.removeAttribute('aria-activedescendant'); };
+  const close = () => { if (isOpen()) list.hidePopover(); on = -1; input.setAttribute('aria-expanded', 'false'); input.removeAttribute('aria-activedescendant'); };
+  const place = () => { const r = input.getBoundingClientRect(), below = innerHeight - r.bottom - 12, up = below < 180 && r.top > below; Object.assign(list.style, { left: `${r.left}px`, width: `${r.width}px`, maxHeight: `${Math.min(260, up ? r.top - 12 : below)}px`, top: up ? 'auto' : `${r.bottom + 4}px`, bottom: up ? `${innerHeight - r.top + 4}px` : 'auto' }); };
+  const draw = () => {
+    const { names, removable } = from(), text = input.value.trim(), q = typed ? text.toLowerCase() : '', starts = n => n.toLowerCase().startsWith(q);
+    const hits = names.filter(n => n.toLowerCase().includes(q)).sort((a, b) => starts(b) - starts(a) || a.localeCompare(b)), add = text && !names.some(n => same(n, text));
+    if (!hits.length && !add) return close();
+    show(list, html`${hits.map((n, i) => html`<div role="option" id="${list.id}-${i}" data-name="${n}"><span class="trunc">${n}</span>${removable(n) && html`<button type="button" tabindex="-1" data-forget="${n}" aria-label="Remove ${n} from this list" title="Remove from this list">${icon('x', 12)}</button>`}</div>`)}${add && html`<div role="option" id="${list.id}-add" class="add" data-name="${text}">${icon('plus', 13)}<span class="trunc">Add "${text}"</span></div>`}`);
+    if (!isOpen()) list.showPopover();
+    input.setAttribute('aria-expanded', 'true'); place(); list.scrollTop = 0;
+    const now = hits.findIndex(n => same(n, text));   // nothing is highlighted until there's something to match
+    mark(!text ? null : now >= 0 ? now : hits.length && typed ? 0 : hits.length);
+  };
+  const pick = o => { input.value = o.dataset.name; typed = false; close(); };
+  input.addEventListener('input', () => { typed = true; draw(); });
+  input.addEventListener('focus', () => { typed = false; draw(); });
+  input.addEventListener('click', () => { if (!isOpen()) draw(); });
+  input.addEventListener('blur', () => { const n = from().names.find(x => same(x, input.value.trim())); if (n) input.value = n; close(); });
+  input.addEventListener('keydown', e => {
+    if (e.isComposing) return;
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); if (!isOpen()) draw(); else mark(on < 0 && e.key === 'ArrowUp' ? -1 : on + (e.key === 'ArrowDown' ? 1 : -1)); }
+    else if (e.key === 'Enter' && isOpen()) { e.preventDefault(); const o = opts()[on]; if (o) pick(o); else close(); }
+    else if (e.key === 'Escape' && isOpen()) { e.preventDefault(); e.stopPropagation(); close(); }
+  });
+  list.addEventListener('mousedown', e => { if (e.target.closest('[role=option]')) e.preventDefault(); });   // keeps the cursor in the box
+  list.addEventListener('click', async e => {
+    e.stopPropagation();
+    const x = e.target.closest('[data-forget]'), o = e.target.closest('[role=option]');
+    if (x) { try { await from().remove(x.dataset.forget); if (same(input.value.trim(), x.dataset.forget)) input.value = ''; if (document.activeElement === input) draw(); } catch (err) { f.querySelector('.err').textContent = err.message; } } else if (o) pick(o);
+  });
+  f.addEventListener('scroll', () => isOpen() && place()); modal.addEventListener('close', close, { once: true });
+}
+/** Every company to choose from: watched, in the alerts, and typed in before. */
+function companyList() {
+  const known = new Map();
+  for (const n of [...m.companies.map(c => c.name), ...m.jobs.map(j => j.company), ...m.saved_companies]) if (!known.has(n.toLowerCase())) known.set(n.toLowerCase(), n);
+  const found = new Set([...m.companies.map(c => c.name), ...m.jobs.map(j => j.company)].map(n => n.toLowerCase()));
+  return { names: [...known.values()], removable: n => !found.has(n.toLowerCase()) && !m.peopleAt(n).length, remove: n => must('forget_company', { name: n }) };
 }
 const must = (action, body) => change(action, body, { quiet: true });
 const appList = () => [...m.apps].sort((a, b) => a.company.localeCompare(b.company)).map(a => [a.id, `${a.company}, ${a.title}`]);
@@ -165,13 +214,18 @@ function personForm(p, { company, job } = {}) {
   const about = [['', 'No particular job'], ...m.jobs.filter(j => !j.hidden || j.id === (p?.job_id || job)).map(j => [j.id, `${j.company}, ${j.title}`])];
   form({ title: p ? p.name : 'Add person', button: p ? 'Save' : 'Add person', wide: true, note: !p && 'Copy the link from their LinkedIn profile.',
     fields: [{ name: 'profile', label: 'LinkedIn profile', type: 'url', hint: 'https://www.linkedin.com/in/...', value: p?.profile },
-      { name: 'name', label: 'Name', hint: p ? '' : 'Taken from the link if it can be', value: p?.name, half: 1 }, { name: 'company', label: 'Company', value: p?.company || company, half: 1 },
+      { name: 'name', label: 'Name', hint: p ? '' : 'Taken from the link if it can be', value: p?.name, half: 1 }, { name: 'company', label: 'Company', hint: 'Search or add a company', value: p?.company || company, half: 1, suggest: companyList },
       { name: 'role', label: 'Their job', hint: 'Software Engineer, recruiter...', value: p?.role, half: 1 }, { name: 'city', label: 'City', value: p?.city, half: 1 },
       { name: 'job_id', label: 'Job you want a referral for', type: 'select', options: about, value: p?.job_id || job || '' },
       { name: 'stage', label: 'Stage', type: 'select', options: m.choices.stages, value: p?.stage || 'To connect', half: 1 }, { name: 'due', label: 'Follow up on', type: 'date', value: p?.due, half: 1 },
       { name: 'notes', label: 'Notes', type: 'textarea', hint: 'How you know them, what you said', value: p?.notes }],
     extra: p && ['Delete', () => confirmThen(`Delete ${p.name}?`, 'They\'re removed from your list, with your notes about them.', 'Delete', async () => { await must('delete_person', { id: p.id }); redrawJob(); }, `${p.name} deleted.`)],
-    save: async v => { const r = await must('save_person', { ...v, ...(p && { id: p.id }) }); redrawJob(); toast(p ? 'Saved.' : `${r.name} added to your referrals.`, p || S.page === 'referrals' ? [] : [['See the list', () => go('referrals')]]); } });
+    save: async v => {
+      const name = v.company.trim(), fresh = !companyList().names.some(n => n.toLowerCase() === name.toLowerCase());
+      const r = await must('save_person', { ...v, ...(p && { id: p.id }) }); redrawJob();
+      toast(`${p ? 'Saved.' : `${r.name} added to your referrals.`}${fresh ? ` ${name} is on your company list for next time.` : ''}`,
+        fresh ? [['Check it for jobs too', () => companyForm(name)]] : p || S.page === 'referrals' ? [] : [['See the list', () => go('referrals')]]);
+    } });
 }
 const redrawJob = () => { if (drawer.open && !drawerApp && S.job) jobDrawer(S.job); };
 async function movePerson(id, stage) {
@@ -184,8 +238,8 @@ function askMoved(id) {   // their profile has just opened in a new tab
   const p = m.person(id), ask = { 'To connect': `Did you send ${p.name} a request?`, 'Request sent': `Did ${p.name} accept?`, Connected: `Did you ask ${p.name} for a referral?` }[p.stage];
   if (ask) toast(ask, [['Yes', () => movePerson(id, NEXT[p.stage][0])]], true);
 }
-const companyForm = () => form({ title: 'Add company', button: 'Add company', note: 'For a company that isn\'t built in, paste a link to any job on its careers site.',
-  fields: [{ name: 'name', label: 'Company' }, { name: 'url', label: 'Job link (optional)', type: 'url', hint: 'https://' }],
+const companyForm = name => form({ title: 'Add company', button: 'Add company', note: 'For a company that isn\'t built in, paste a link to any job on its careers site.',
+  fields: [{ name: 'name', label: 'Company', value: name }, { name: 'url', label: 'Job link (optional)', type: 'url', hint: 'https://' }],
   save: async v => { const r = await must('add_company', v); toast(r.readable ? `Watching ${r.name} from the next check.` : `${r.name} added, but its careers site can't be checked automatically.`); } });
 const confirmThen = (title, note, button, run, done, danger = true) => form({ title, note, button, danger, fields: [], save: async () => { await run(); toast(done); } });
 
@@ -237,8 +291,8 @@ const DO = {
   theme: () => change('set_setting', { name: 'theme', value: document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark' }),
   close: b => b.closest('dialog').close(), retry: () => { show($('#boot'), html`<span class="spin"></span>Loading your dashboard`); refresh(); },
   'toggle-more': () => { S.more = !S.more; draw(); }, board: () => { S.view = 'board'; go('applications', { st: '' }); },
-  'add-app': addApp, 'add-company': companyForm, 'add-interview': b => interviewForm(null, b.dataset.for), 'add-followup': b => followupForm(null, b.dataset.for),
-  'toggle-news': () => { S.news = !S.news; draw(); }, 'reload-skills': () => { S.skills = S.skillsFor = null; draw(); }, 'clear-skills': () => { S.sk = S.sq = S.sg = S.sco = ''; draw(); },
+  'add-app': addApp, 'add-company': () => companyForm(), 'add-interview': b => interviewForm(null, b.dataset.for), 'add-followup': b => followupForm(null, b.dataset.for),
+  'toggle-firms': () => { S.firms = !S.firms; draw(); }, 'toggle-news': () => { S.news = !S.news; draw(); }, 'reload-skills': () => { S.skills = S.skillsFor = null; draw(); }, 'clear-skills': () => { S.sk = S.sq = S.sg = S.sco = ''; draw(); },
   'add-person': b => personForm(null, { company: b.dataset.company, job: b.dataset.about }), 'clear-people': () => { S.rq = S.rc = ''; draw(); },
   'clear-jobs': () => { Object.assign(S, { q: '', company: '', place: '', years: '', source: '', age: '', tab: 'All' }); draw(); }, 'clear-apps': () => { S.aq = S.st = ''; draw(); },
 };
@@ -250,6 +304,7 @@ const CLICK = {
   pick: v => { S.job = v; if (S.details.get(v)?.error) S.details.delete(v); draw(); if (narrow.matches) jobDrawer(v); },
   person: v => personForm(m.person(v)), step: (v, b) => movePerson(v, b.dataset.to), profile: v => setTimeout(askMoved, 300, v),
   sktab: v => { S.sk = v; draw(true); }, skill: v => { S.skill = S.skill === v ? '' : v; draw(); document.querySelector(`button[data-skill="${CSS.escape(v)}"]`)?.focus({ preventScroll: true }); },
+  firm: v => { S.firm = S.firm === v ? '' : v; draw(); document.querySelector(`button[data-firm="${CSS.escape(v)}"]`)?.focus({ preventScroll: true }); },
   app: v => openApp(v), interview: v => interviewForm(find('interviews', v)), followup: v => followupForm(find('followups', v)),
   done: async v => { const f = find('followups', v); if (await change('finish_followup', { id: f.id, done: true })) toast(`Follow-up with ${m.app(f.app_id).company} done.`, [['Undo', () => change('finish_followup', { id: f.id, done: false })], ['Set the next one', () => followupForm(null, f.app_id)]]); },
   tab: v => { S.tab = v; S.jobRows = STEP; draw(true); }, view: v => { S.view = v; draw(true); }, more: v => { S[v] += STEP; draw(); },
@@ -260,7 +315,7 @@ const CLICK = {
 };
 document.addEventListener('click', e => {
   if (e.target.closest('select,input,textarea,label')) return;
-  const b = e.target.closest('button,a,tr[data-app],tr[data-skill]'); if (!b) return;
+  const b = e.target.closest('button,a,tr[data-app],tr[data-skill],tr[data-firm]'); if (!b) return;
   const k = Object.keys(b.dataset).find(k => CLICK[k]); if (k) CLICK[k](b.dataset[k], b);
 });
 document.addEventListener('change', async e => {
@@ -302,6 +357,7 @@ setInterval(async () => {
   if (writing && drawer.open) drawerApp ? renderDrawer() : S.job && jobDrawer(S.job);
 }, 3000);
 let last = Date.now();
+narrow.addEventListener('change', () => m && S.page === 'alerts' && draw());   // a widened window shows the job beside the list
 document.addEventListener('visibilitychange', () => { if (!document.hidden && m && !busy()) { last = Date.now(); refresh(); } });
 dark.addEventListener('change', () => m && theme());
 addEventListener('hashchange', route);

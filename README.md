@@ -46,7 +46,7 @@ Run `python3 job_alert.py dashboard` (Windows: `python job_alert.py dashboard`),
 - **Job alerts:** every job found so far, with filters. Save the good ones, mark the rest as not relevant, and read the description without leaving the page. Press `J`/`K` to move, `S` to save, `X` for not relevant, `O` to open.
 - **Applications:** each job you save or apply to, as a table or a board you can drag cards across. You can also add jobs you found elsewhere. Click one for notes, people, salary, interviews and history.
 - **Interviews, Calendar and Follow-ups:** what's coming up and what's overdue. A follow-up is set 7 days after you mark a job as applied. Change that in Settings.
-- **Analytics:** how many replies and interviews you're getting. Rates only appear once there are at least 10 to count.
+- **Analytics:** how many replies and interviews you're getting, and which companies have the most openings. Rates only appear once there are at least 10 to count. Openings are the jobs that matched your search in the last 30 days.
 - **Companies and Settings:** change what's checked without using the terminal.
 
 Everything is saved in `tracker.db` in the `.job-alert` folder, with a daily copy in `tracker.backup.db`. New checks never change what you've typed. The dashboard works only on the computer it runs on, so you can't open it on your phone. Its link holds a private key, so don't share it.
@@ -59,7 +59,7 @@ Each company has buttons that open LinkedIn searches:
 - **People in your role**, **recruiters** and **anyone** at that company, in the job's own city
 - **People you know** there: your own LinkedIn connections
 
-When you find someone, click **Add person** on the job and paste their profile link. The dashboard's **Referrals** page then keeps track of who to connect with, who has accepted, who you've asked and when to follow up. The script never reads LinkedIn or contacts anyone: you add people and send messages yourself.
+When you find someone, click **Add person** on the job and paste their profile link. The **Company** box searches the companies you watch, and remembers any new one you type. The dashboard's **Referrals** page then keeps track of who to connect with, who has accepted, who you've asked and when to follow up. The script never reads LinkedIn or contacts anyone: you add people and send messages yourself.
 
 Pick 2 or 3 people. Send a short connection note: who you are, the exact job link, and one line on why you fit. Do it the same day the job is posted.
 

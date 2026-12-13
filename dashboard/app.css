@@ -206,3 +206,10 @@ tr.plain{cursor:default}.agenda{display:none}
 .sk .jobs:hover{background:none}.sk .jobs td{padding:4px 16px 16px 56px;height:auto}.sk .jobs ul{display:grid;gap:10px}.sk .jobs a{display:inline-flex;gap:5px;align-items:center;font-weight:550;color:inherit}.sk .jobs p{color:var(--ink3);font-size:12.5px}.feed b{font-weight:600}
 @media(max-width:860px){.sk .share{grid-template-columns:minmax(36px,1fr) auto;gap:8px}.sk td,.sk th{padding-left:8px;padding-right:8px}.sk td:first-child,.sk th:first-child{width:34px;padding-left:12px}.sk .jobs td{padding-left:12px}}
 @media(max-width:860px){.ppl>li{flex-wrap:wrap}.ppl .tx{flex-basis:60%}.ppl .acts{width:100%;padding-left:40px;flex-direction:row-reverse;justify-content:flex-end}}
+.mv{display:inline-flex;align-items:center;gap:4px;position:relative;vertical-align:middle}.mv.up svg{color:var(--offer)}.mv.down svg{color:var(--late)}.mv.same{color:var(--ink3)}
+.sug{position:fixed;inset:auto;margin:0;padding:4px;overflow:auto;overscroll-behavior:contain;border:1px solid var(--line2);border-radius:8px;background:var(--panel);color:var(--ink);box-shadow:var(--pop)}
+.sug [role=option]{display:flex;align-items:center;gap:8px;min-height:30px;padding:0 4px 0 8px;border-radius:5px;cursor:pointer}.sug [role=option]>.trunc{flex:1;min-width:0}
+.sug [role=option]:hover{background:var(--hover)}.sug [aria-selected=true]{background:var(--accent-soft)!important}.sug .add{color:var(--accent);font-weight:500}
+.sug button{display:grid;place-items:center;width:24px;height:24px;border-radius:5px;color:var(--ink3);flex:none}.sug button:hover{background:var(--line);color:var(--ink)}
+@media(max-width:860px){.sug [role=option]{min-height:40px}.sug button{width:32px;height:32px}}
+.firms .share .num{min-width:3ch;text-align:right}.card>header:has(.hint){padding-top:12px;padding-bottom:12px}.card>header .hint{margin-top:2px;font-weight:400}
